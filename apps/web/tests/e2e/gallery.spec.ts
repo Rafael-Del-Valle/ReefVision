@@ -185,6 +185,20 @@ test("imports an image and updates leakage-group metadata", async ({
     page.getByRole("heading", { name: "Project gallery" }),
   ).toBeVisible();
 
+  const filters = page.locator("form.gallery-filters");
+  const filename = filters.getByPlaceholder("Search filenames");
+  for (const width of [1440, 1100, 700, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    await filename.fill("reef-field");
+    await expect
+      .poll(() =>
+        filters.evaluate((form) => form.scrollWidth - form.clientWidth),
+      )
+      .toBeLessThanOrEqual(1);
+    await filters.getByRole("button", { name: "Clear", exact: true }).click();
+    await expect(filename).toHaveValue("");
+  }
+
   await page.getByLabel("Import files").setInputFiles({
     name: "swiftia-frame.png",
     mimeType: "image/png",
