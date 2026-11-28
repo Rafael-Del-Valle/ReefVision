@@ -42,6 +42,7 @@ from reefvision.ml.ultralytics_tuning import (
     effective_search_space,
     normalize_tuning_csv,
 )
+from reefvision.repositories.dataset_versions import DatasetVersionRepository
 from reefvision.repositories.jobs import JobRepository
 from reefvision.storage.checkpoint_approvals import verified_registered_checkpoint
 from reefvision.storage.datasets import write_yolo_detection_export
@@ -221,6 +222,11 @@ def process_training_job(settings: Settings, factory: sessionmaker[Session], job
             version_row = session.get(DatasetVersion, run.dataset_version_id)
             if project is None or version_row is None:
                 raise RuntimeError("Training run references missing project or dataset version")
+            feedback_blocker = DatasetVersionRepository(session).feedback_training_blocker(
+                version_row
+            )
+            if feedback_blocker:
+                raise RuntimeError(feedback_blocker)
             if run.task != "detect":
                 raise RuntimeError(
                     "This Training foundation currently executes only object-detection runs"

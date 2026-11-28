@@ -428,7 +428,10 @@ def test_closed_round_keeps_feedback_at_closure_when_queue_is_revisited(client: 
     assert feedback["feedback_dataset_version_id"] is None
 
 
-def test_project_test_groups_stay_out_of_live_and_separate_pool_rounds(client: TestClient) -> None:
+@pytest.mark.parametrize("holdout_split", ["validation", "test"])
+def test_project_holdout_groups_stay_out_of_live_and_separate_pool_rounds(
+    client: TestClient, holdout_split: str
+) -> None:
     project = create_project(client, "Longitudinal test holdout")
     prefix = f"/api/v1/projects/{project['id']}"
     original, safe = _import_images(client, project["id"])
@@ -444,7 +447,7 @@ def test_project_test_groups_stay_out_of_live_and_separate_pool_rounds(client: T
             "name": "Study split",
             "eligible_annotation_statuses": ["unannotated"],
             "split_method": "manual",
-            "manual_assignments": [{"image_id": original, "split": "test"}],
+            "manual_assignments": [{"image_id": original, "split": holdout_split}],
         },
     )
     assert reference.status_code == 201, reference.text
@@ -549,7 +552,10 @@ def test_automatic_feedback_does_not_designate_reviewed_acquisitions_as_new_hold
     assert {item["split"] for item in items} == {"train"}
 
 
-def test_new_test_assignment_blocks_feedback_on_an_already_open_round(client: TestClient) -> None:
+@pytest.mark.parametrize("holdout_split", ["validation", "test"])
+def test_new_holdout_assignment_blocks_feedback_on_an_already_open_round(
+    client: TestClient, holdout_split: str
+) -> None:
     project = create_project(client, "Late holdout assignment")
     prefix = f"/api/v1/projects/{project['id']}"
     _import_images(client, project["id"])
@@ -565,13 +571,260 @@ def test_new_test_assignment_blocks_feedback_on_an_already_open_round(client: Te
             "name": "New test set",
             "eligible_annotation_statuses": ["reviewed"],
             "split_method": "manual",
-            "manual_assignments": [{"image_id": item["image_id"], "split": "test"}],
+            "manual_assignments": [{"image_id": item["image_id"], "split": holdout_split}],
         },
     )
     assert holdout.status_code == 201, holdout.text
     complete = client.post(f"/api/v1/active-learning-rounds/{round_record['id']}/complete")
     assert complete.status_code == 409, complete.text
-    assert "reserved for testing" in complete.json()["detail"]
+    assert "reserved" in complete.json()["detail"]
     assert [version["id"] for version in client.get(f"{prefix}/dataset-versions").json()] == [
         holdout.json()["id"]
     ]
+
+
+def test_separate_pool_feedback_freezes_only_completed_reviews_as_training(
+    client: TestClient,
+) -> None:
+    from sqlalchemy import select
+
+    project = create_project(client, "Post-review mask feedback")
+    prefix = f"/api/v1/projects/{project['id']}"
+
+    def image(name: str, width: int) -> str:
+        row = import_one(client, project["id"], filename=name, relative_path=name, size=(width, 64))
+        return str(row["successful"][0]["image_id"])
+
+    original = {
+        split: image(f"{split}.png", 81 + i)
+        for i, split in enumerate(("train", "validation", "test"))
+    }
+    for image_id in original.values():
+        assert client.patch(
+            f"/api/v1/images/{image_id}", json={"annotation_status": "reviewed"}
+        ).is_success
+    baseline = client.post(
+        f"{prefix}/dataset-versions",
+        json={
+            "name": "Fixed reference",
+            "eligible_annotation_statuses": ["reviewed"],
+            "split_method": "manual",
+            "manual_assignments": [
+                {"image_id": image_id, "split": split} for split, image_id in original.items()
+            ],
+        },
+    ).json()
+    fixed_url = f"/api/v1/dataset-versions/{baseline['id']}/items"
+    before = client.get(fixed_url).json()
+    unseen = {image("pool1.png", 95), image("pool2.png", 96)}
+    pool = client.post(
+        f"{prefix}/dataset-versions",
+        json={
+            "name": "Unassigned pool",
+            "eligible_annotation_statuses": ["unannotated"],
+            "split_method": "none",
+        },
+    ).json()
+    round_record = client.post(
+        f"{prefix}/active-learning-rounds",
+        json={"name": "Mask corrections", "dataset_version_id": pool["id"], "requested_size": 2},
+    ).json()
+    done, skipped = round_record["selection_manifest_json"]["items"]
+    assert {done["image_id"], skipped["image_id"]} == unseen
+    model = _seed_detector_proposals(client, project, {done["image_id"]: 0.8})
+    app = cast(FastAPI, client.app)
+    with app.state.session_factory() as session:
+        proposal = session.scalar(
+            select(PredictionProposal).where(PredictionProposal.model_id == model)
+        )
+        assert proposal is not None
+        proposal.geometry_kind = "polygon_mask"
+        proposal.polygon_json = [[7, 5], [47, 7], [33, 34]]
+        proposal_id = proposal.id
+        session.commit()
+    accepted = client.post(
+        f"/api/v1/prediction-proposals/{proposal_id}/accept",
+        json={"polygon_json": [[8, 5], [47, 7], [33, 34]]},
+    )
+    assert accepted.is_success, accepted.text
+    assert accepted.json()["proposal"]["review_status"] == "edited_and_accepted"
+    assert client.patch(
+        f"/api/v1/images/{done['image_id']}", json={"annotation_status": "reviewed"}
+    ).is_success
+    assert client.post(f"/api/v1/review-queue-items/{done['queue_item_id']}/complete").is_success
+    close = f"/api/v1/active-learning-rounds/{round_record['id']}/complete"
+    assert client.post(close).status_code == 409
+    _mark_image_reviewed(client, project, skipped["image_id"])
+    assert client.post(
+        f"/api/v1/review-queue-items/{skipped['queue_item_id']}/skip", json={"reason": "Deferred"}
+    ).is_success
+    result = client.post(close)
+    assert result.is_success, result.text
+    feedback_id = result.json()["feedback_summary_json"]["feedback_dataset_version_id"]
+    summary = result.json()["feedback_summary_json"]
+    assert summary["prediction_review_counts"] == {"segmentation_edited_and_accepted": 1}
+    assert summary["feedback_dataset_annotation_count"] == 0
+    assert summary["feedback_dataset_mask_annotation_count"] == 1
+    snapshot = client.get(f"/api/v1/dataset-versions/{feedback_id}/items").json()
+    assert [(s["image_id"], s["split"], s["mask_annotation_count"]) for s in snapshot] == [
+        (done["image_id"], "train", 1)
+    ]
+    assert client.get(fixed_url).json() == before
+    assert all(
+        s["split"] == "unassigned"
+        for s in client.get(f"/api/v1/dataset-versions/{pool['id']}/items").json()
+    )
+
+
+def test_legacy_feedback_and_its_misassigned_successor_fail_training_preflight(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reefvision.db.models import ActiveLearningRound
+    from reefvision.tests.test_training_workspace import _patch_training_foundation
+
+    _patch_training_foundation(monkeypatch)
+    project = create_project(client, "Archived feedback integrity")
+    prefix = f"/api/v1/projects/{project['id']}"
+    held, selected = _import_images(client, project["id"])
+    for image_id in (held, selected):
+        assert client.patch(
+            f"/api/v1/images/{image_id}", json={"annotation_status": "reviewed"}
+        ).is_success
+
+    def freeze(name: str, split: str, parent: str | None = None) -> str:
+        result = client.post(
+            prefix + "/dataset-versions",
+            json={
+                "name": name,
+                "parent_version_id": parent,
+                "eligible_annotation_statuses": ["reviewed"],
+                "split_method": "manual",
+                "manual_assignments": [
+                    {"image_id": held, "split": split},
+                    {"image_id": selected, "split": "train"},
+                ],
+            },
+        )
+        assert result.is_success, result.text
+        return str(result.json()["id"])
+
+    reference = freeze("Original study", "validation")
+    round_record = client.post(
+        prefix + "/active-learning-rounds",
+        json={"name": "Legacy round", "dataset_version_id": reference, "requested_size": 1},
+    ).json()
+    assert round_record["selection_manifest_json"]["items"][0]["image_id"] == selected
+    legacy = freeze("Historical feedback", "train")
+    app = cast(FastAPI, client.app)
+    with app.state.session_factory() as session:
+        record = session.get(ActiveLearningRound, round_record["id"])
+        assert record is not None
+        record.status = "complete"
+        record.feedback_summary_json = {
+            "completed_image_ids": [selected],
+            "feedback_dataset_version_id": legacy,
+        }
+        session.commit()
+    inherited = freeze("Misassigned successor", "train", legacy)
+    repaired = freeze("Repaired successor", "validation", legacy)
+    for version, blocked in (
+        (legacy, True),
+        (inherited, True),
+        (repaired, False),
+        (reference, False),
+    ):
+        response = client.post(
+            prefix + "/training-preflight",
+            json={
+                "name": "Feedback preflight",
+                "task": "detect",
+                "architecture": "yolo11n.yaml",
+                "dataset_version_id": version,
+            },
+        )
+        assert response.is_success, response.text
+        report = response.json()["leakage_audit"]
+        assert report["blocked"] == blocked, report
+        if blocked:
+            assert any("feedback" in message.lower() for message in report["blockers"])
+
+
+@pytest.mark.parametrize("task", ["detect", "segment"])
+def test_queued_fit_rechecks_legacy_feedback_before_loading_provider(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, task: str
+) -> None:
+    from reefvision.db.models import ActiveLearningRound, TrainingRun
+    from reefvision.jobs import segmentation_training, training
+    from reefvision.tests.test_segmentation_training_worker import _seed_run
+
+    # A run persisted by an older installation can already be in the queue at upgrade.
+    job_id = _seed_run(client)
+    app = cast(FastAPI, client.app)
+    factory = app.state.session_factory
+    with factory() as session:
+        job = session.get(Job, job_id)
+        assert job is not None
+        run_id = job.request_json["training_run_id"]
+        run = session.get(TrainingRun, run_id)
+        assert run is not None
+        project, version = run.project_id, run.dataset_version_id
+        run.task = task
+        session.commit()
+    round_response = client.post(
+        f"/api/v1/projects/{project}/active-learning-rounds",
+        json={"name": "Old feedback", "requested_size": 1},
+    )
+    assert round_response.is_success, round_response.text
+    with factory() as session:
+        record = session.get(ActiveLearningRound, round_response.json()["id"])
+        assert record is not None
+        record.status = "complete"
+        record.feedback_summary_json = {
+            "completed_image_ids": [],
+            "feedback_dataset_version_id": version,
+        }
+        session.commit()
+
+    def unexpected_provider(*args: object) -> None:
+        pytest.fail("An incompatible feedback dataset reached the model provider")
+
+    if task == "segment":
+        monkeypatch.setattr(segmentation_training, "require_provider_ready", unexpected_provider)
+        assert not segmentation_training.process_segmentation_training_job(
+            app.state.settings, factory, job_id
+        )
+    else:
+        monkeypatch.setattr(training, "require_provider_ready", unexpected_provider)
+        assert not training.process_training_job(app.state.settings, factory, job_id)
+    with factory() as session:
+        run = session.get(TrainingRun, run_id)
+        assert run is not None and run.status == "failed"
+        assert "feedback snapshot" in (run.error_message or "")
+        assert run.result_checkpoint_path is None
+
+
+def test_holdout_identity_follows_restored_checksums_and_renamed_groups() -> None:
+    from unittest.mock import Mock
+
+    from sqlalchemy.orm import Session
+
+    from reefvision.repositories.dataset_versions import DatasetVersionRepository
+
+    # Restore records can preserve older membership identities. Ordinary imports instead
+    # deduplicate identical bytes inside a project, which the API test above exercises.
+    session = Mock(spec=Session)
+    session.scalars.return_value = iter(["original"])
+    session.execute.return_value = [
+        ("original", "original-sha", None),
+        ("restored", "original-sha", "old-site"),
+        ("related", "related-sha", "old-site"),
+        ("related", "related-sha", "renamed-site"),
+        ("later", "later-sha", "renamed-site"),
+        ("independent", "other-sha", None),
+    ]
+    assert DatasetVersionRepository(session).project_holdout_image_ids("project") == {
+        "original",
+        "restored",
+        "related",
+        "later",
+    }

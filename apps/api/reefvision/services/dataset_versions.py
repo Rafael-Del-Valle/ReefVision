@@ -154,7 +154,9 @@ class DatasetVersionService:
             manifest_json=version.manifest_json,
         )
 
-    def _eligible_images(self, project_id: str, statuses: list[str]) -> list[CandidateImage]:
+    def _eligible_images(
+        self, project_id: str, statuses: list[str], *, image_ids: set[str] | None = None
+    ) -> list[CandidateImage]:
         image_statement = (
             select(ImageAsset)
             .where(
@@ -163,6 +165,8 @@ class DatasetVersionService:
             )
             .order_by(ImageAsset.created_at.desc(), ImageAsset.id)
         )
+        if image_ids is not None:
+            image_statement = image_statement.where(ImageAsset.id.in_(image_ids))
         images = list(self.session.scalars(image_statement))
         if not images:
             return []
