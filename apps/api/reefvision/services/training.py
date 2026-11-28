@@ -871,6 +871,9 @@ class TrainingService:
             blockers.append("One or more source images appear in multiple dataset splits")
         if group_leak_count:
             blockers.append("One or more source groups appear in multiple dataset splits")
+        feedback_blocker = self.versions.feedback_training_blocker(version, resolved_items)
+        if feedback_blocker:
+            blockers.append(feedback_blocker)
         return TrainingLeakageAuditResponse(
             blocked=bool(blockers),
             warnings=[],

@@ -41,6 +41,7 @@ from reefvision.ml.dependencies import (
     require_provider_ready,
 )
 from reefvision.ml.providers import resolve_torch_device
+from reefvision.repositories.dataset_versions import DatasetVersionRepository
 from reefvision.storage.models import hash_model_file
 from reefvision.storage.projects import resolve_managed_project_path
 from reefvision.storage.segmentation_exports import (
@@ -101,6 +102,11 @@ def process_segmentation_training_job(
             )
             if project is None or version_row is None:
                 raise RuntimeError("Training run references missing project or dataset version")
+            feedback_blocker = DatasetVersionRepository(session).feedback_training_blocker(
+                version_row
+            )
+            if feedback_blocker:
+                raise RuntimeError(feedback_blocker)
             if run.task != SEGMENTATION_TASK:
                 raise RuntimeError("Segmentation worker received a non-segmentation training run")
             if dict(run.tuning_config_json).get("mode", "disabled") != "disabled":

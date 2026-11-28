@@ -26,7 +26,7 @@ from reefvision.schemas.active_learning import (
     ActiveLearningRoundCreateRequest,
     ActiveLearningRoundResponse,
 )
-from reefvision.schemas.dataset_versions import DatasetVersionCreateRequest, SplitRatios
+from reefvision.schemas.dataset_versions import DatasetVersionCreateRequest, ManualSplitAssignment
 from reefvision.schemas.review_queues import ReviewQueueCreateRequest, ReviewScoreWeights
 from reefvision.services.mask_aware_dataset_versions import MaskAwareDatasetVersionService
 from reefvision.services.review_queue_transaction_16 import begin_serialized_review_triage
@@ -266,21 +266,24 @@ class ActiveLearningRoundService:
         image_ids = [item.image_id for item in items]
         prediction_counts: Counter[str] = Counter()
         if image_ids:
-            detection_query = select(PredictionProposal.review_status).where(
-                PredictionProposal.image_id.in_(image_ids)
-            )
+            proposal_query = select(
+                PredictionProposal.geometry_kind, PredictionProposal.review_status
+            ).where(PredictionProposal.image_id.in_(image_ids))
             classification_query = select(ClassificationPrediction.status).where(
                 ClassificationPrediction.image_id.in_(image_ids)
             )
             if round_record.model_ids_json:
-                detection_query = detection_query.where(
+                proposal_query = proposal_query.where(
                     PredictionProposal.model_id.in_(round_record.model_ids_json)
                 )
                 classification_query = classification_query.where(
                     ClassificationPrediction.model_id.in_(round_record.model_ids_json)
                 )
-            for status in self.session.scalars(detection_query):
-                prediction_counts[f"detection_{status}"] += 1
+            for geometry, status in self.session.execute(proposal_query):
+                task = (
+                    "segmentation" if geometry in {"polygon_mask", "raster_mask"} else "detection"
+                )
+                prediction_counts[f"{task}_{status}"] += 1
             for status in self.session.scalars(classification_query):
                 prediction_counts[f"classification_{status}"] += 1
         terminal = state_counts["completed"] + state_counts["skipped"]
@@ -315,12 +318,19 @@ class ActiveLearningRoundService:
 
         completed_image_ids = list(dict.fromkeys(item.image_id for item in completed_items))
         images = list(
-            self.session.scalars(select(ImageAsset).where(ImageAsset.id.in_(completed_image_ids)))
+            self.session.scalars(
+                select(ImageAsset).where(
+                    ImageAsset.project_id == round_record.project_id,
+                    ImageAsset.id.in_(completed_image_ids),
+                )
+            )
         )
         images_by_id = {image.id: image for image in images}
         missing_ids = [image_id for image_id in completed_image_ids if image_id not in images_by_id]
         if missing_ids:
-            raise ConflictError("One or more selected review images no longer exist")
+            raise ConflictError(
+                "One or more selected review images no longer belong to the project"
+            )
         not_reviewed = [
             images_by_id[image_id].original_filename
             for image_id in completed_image_ids
@@ -334,35 +344,36 @@ class ActiveLearningRoundService:
                 f"workspace before closing the round: {examples}{suffix}"
             )
 
+        versions = MaskAwareDatasetVersionService(self.session, self.settings)
+        completed_ids = set(completed_image_ids)
+        if completed_ids & versions.versions.project_holdout_image_ids(round_record.project_id):
+            raise ConflictError(
+                "A completed selection is now reserved for validation or testing. "
+                "Create a new acquisition round with the remaining eligible images."
+            )
         parent = self._dataset_version(round_record.project_id, round_record.dataset_version_id)
         dataset_request = DatasetVersionCreateRequest(
             name=f"{round_record.name[:160]} — feedback",
             notes=(
                 "Immutable post-review dataset produced by active-learning round "
-                f"{round_record.id}. Completed queue items were required to have reviewed "
-                "image annotation status before inclusion. Project test groups and matching "
-                "source files are excluded. Newly allocated groups are training feedback."
+                f"{round_record.id}. This training feedback contains exactly the completed "
+                "selections with reviewed annotations. Historical validation and test images, "
+                "matching source files and their groups are protected."
             ),
             creator=round_record.created_by,
-            parent_version_id=round_record.dataset_version_id,
+            parent_version_id=parent.id if parent is not None else None,
             eligible_annotation_statuses=["reviewed"],
-            split_method="group_random",
-            requested_ratios=SplitRatios(train=1.0, validation=0.0, test=0.0),
-            split_seed=parent.split_seed if parent is not None else 0,
-            reuse_parent_assignments=parent is not None,
+            split_method="manual",
+            manual_assignments=[
+                ManualSplitAssignment(image_id=image_id, split="train")
+                for image_id in completed_image_ids
+            ],
         )
-        versions = MaskAwareDatasetVersionService(self.session, self.settings)
-        historical_test_ids = versions.versions.project_test_image_ids(round_record.project_id)
-        if historical_test_ids.intersection(completed_image_ids):
-            raise ConflictError(
-                "A completed selection has since been reserved for testing. "
-                "Create a new acquisition round with the remaining eligible images."
-            )
         created = versions.create_version(
             round_record.project_id,
             dataset_request,
             commit=False,
-            excluded_image_ids=historical_test_ids,
+            image_ids=completed_ids,
         )
         return self.session.get(DatasetVersion, created.id)
 
@@ -393,6 +404,9 @@ class ActiveLearningRoundService:
                     "feedback_manifest_sha256": feedback_dataset.manifest_sha256,
                     "feedback_dataset_image_count": feedback_dataset.image_count,
                     "feedback_dataset_annotation_count": feedback_dataset.annotation_count,
+                    "feedback_dataset_mask_annotation_count": (
+                        feedback_dataset.mask_annotation_count
+                    ),
                     "completed_image_ids": list(
                         dict.fromkeys(item.image_id for item in completed_items)
                     ),
