@@ -602,6 +602,10 @@ select:hover {
 }
 
 /* Prompt 2: gallery and annotation workspace */
+.gallery-panel > .rv-workspace-content {
+  container: gallery / inline-size;
+}
+
 .gallery-panel .rv-page-header {
   padding-bottom: var(--rv-space-4);
   border-bottom: 1px solid var(--rv-border);
@@ -619,6 +623,12 @@ select:hover {
   border: 1px solid var(--rv-border);
   border-radius: var(--rv-radius-md);
   background: var(--rv-panel-soft);
+}
+
+@container gallery (max-width: 58rem) {
+  .gallery-filters {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  }
 }
 
 .gallery-selection-toolbar {
@@ -1232,10 +1242,6 @@ select:hover {
 }
 
 @media (max-width: 75rem) {
-  .gallery-filters {
-    grid-template-columns: repeat(3, minmax(10rem, 1fr));
-  }
-
   .annotation-editor-body {
     grid-template-columns: 4.35rem minmax(0, 1fr) minmax(17rem, 20rem);
   }
@@ -1260,9 +1266,5 @@ select:hover {
 
   .annotation-canvas-panel {
     min-height: 56vh;
-  }
-
-  .gallery-filters {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
