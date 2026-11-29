@@ -1,7 +1,42 @@
-# 2026-09-23 AirData end-to-end operational validation
+# WhaleDrone telemetry validation
 
-This section supersedes the earlier SRT-only availability status for the current
-AirData integration. The historical Task 2.5 baseline remains below for provenance.
+## 2026-11-28 candidate field replay
+
+ReefVision uses video-synchronized DJI SRT when the requested fields are present.
+An independently aligned AirData flight log supplies missing fields. The first
+field replay on candidate `3b5eb30fa` passed the MP4/SRT pairing and conditional
+projection cases. The AirData validator failed because it still required AirData
+to supply all five provenance fields. The priority rule changed in `c070ad8a1`
+on September 25. The September 23 results below record the earlier policy.
+
+The updated validator checks the source and numeric value of position, relative
+altitude and three gimbal angles at each projected annotation. It also checks the
+aligned flight-log fallback at the same video instant with SRT absent. The test
+keeps the original coverage and 100 ms timing requirements. The two original 4K
+MP4s, both sidecars, flight log, annotation table and calibration came from the
+same public dataset revision. [WhaleDrone source files](https://huggingface.co/datasets/LucieLprt-Dvldr/WhaleDrone/tree/e78c4db9b5e77a582fdac3cb24085c9d8286f818)
+
+| Observation | Clip 0001 | Clip 0003 |
+| --- | ---: | ---: |
+| Projected annotation rows | 88 | 138 |
+| Distinct video frames | 44 | 58 |
+| Aligned AirData fallback rows checked | 88 | 138 |
+| Maximum video synchronization error | 7.77 ms | 16.67 ms |
+| Mean distance from DVM coordinates | 18.34 m | 11.48 m |
+| Median distance from DVM coordinates | 9.03 m | 7.26 m |
+| Root-mean-square distance from DVM coordinates | 27.43 m | 17.76 m |
+
+Both clips used metadata read from the original MP4. SRT supplied all five
+provenance fields on this cohort. DVM derives its own coordinates from AirData
+and camera geometry, and the test uses the existing documented 5 m project
+height adjustment. The measured differences are larger than under the historical
+AirData-preferred policy. Absolute location accuracy still requires independent
+surveyed reference positions and verified surface heights.
+
+## 2026-09-23 AirData end-to-end operational validation
+
+This section records the AirData-preferred implementation tested on September 23.
+The historical Task 2.5 baseline remains below for provenance.
 
 The production AirData parser, managed sidecar persistence, persisted alignment,
 field-level AirData precedence, project height datum, and existing
