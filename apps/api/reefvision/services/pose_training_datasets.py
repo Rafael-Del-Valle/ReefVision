@@ -47,6 +47,25 @@ PACKAGE_MANIFEST_FILENAME = "reefvision-pose-training-manifest.json"
 PACKAGE_ITEMS_FILENAME = "items.jsonl"
 
 
+def frozen_pose_video_identity(
+    video: VideoAsset, sha256: str, revision: int, provenance: dict[str, Any]
+) -> dict[str, Any]:
+    """Canonical source identity used by both frozen item fingerprints and their verifier."""
+    identity: dict[str, Any] = {
+        "video_id": video.id,
+        "sha256": sha256,
+        "revision": revision,
+        "original_filename": video.original_filename,
+        "width_px": video.width_px,
+        "height_px": video.height_px,
+        "frame_count": video.frame_count,
+        "fps": video.fps,
+    }
+    if still := provenance.get("pose_still_source"):
+        identity.update(media_kind="still_image", fps=None, pose_still_source=still)
+    return identity
+
+
 class PoseTrainingDatasetService:
     def __init__(self, session: Session) -> None:
         self.session = session
@@ -157,6 +176,11 @@ class PoseTrainingDatasetService:
             "keypoint_count": revision.keypoint_count,
             "allows_repeated_labels": (revision.allows_repeated_labels),
             "content_hash": revision.content_hash,
+            **(
+                {"definition": dict(revision.definition_json)}
+                if revision.definition_json is not None
+                else {}
+            ),
         }
 
     def _model_snapshots(
@@ -291,6 +315,10 @@ class PoseTrainingDatasetService:
             )
 
         provenance = dict(candidate.provenance_json or {})
+        if still := (video.metadata_json or {}).get("pose_still_source"):
+            provenance["pose_still_source"] = dict(still)
+            if still.get("group_key"):
+                provenance["group_key"] = still["group_key"]
         source_video_sha = provenance.get("video_sha256")
         if (
             isinstance(source_video_sha, str)
@@ -353,16 +381,7 @@ class PoseTrainingDatasetService:
             "candidate_id": candidate.id,
             "project_id": project_id,
             "source_round_id": round_record.id,
-            "video": {
-                "video_id": video.id,
-                "sha256": video.sha256,
-                "revision": video.revision,
-                "original_filename": (video.original_filename),
-                "width_px": video.width_px,
-                "height_px": video.height_px,
-                "frame_count": video.frame_count,
-                "fps": video.fps,
-            },
+            "video": frozen_pose_video_identity(video, video.sha256, video.revision, provenance),
             "video_track_id": track.id,
             "label_class_id": track.label_class_id,
             "verified_track_revision": track.revision,
@@ -505,6 +524,15 @@ class PoseTrainingDatasetService:
             pose_schema_content_hash,
         ) = next(iter(schema_identities))
 
+        schema_revision_row = self.session.scalar(
+            select(PoseLandmarkSchemaRevision).where(
+                PoseLandmarkSchemaRevision.schema_id == pose_schema_id,
+                PoseLandmarkSchemaRevision.revision == pose_schema_revision,
+            )
+        )
+        if schema_revision_row is None:
+            raise ConflictError("Verified pose schema revision no longer exists")
+
         source_retraining_manifest = retraining_manifest.model_dump(mode="json")
         source_retraining_manifest_sha256 = canonical_json_sha256(source_retraining_manifest)
 
@@ -519,6 +547,11 @@ class PoseTrainingDatasetService:
                 "schema_id": pose_schema_id,
                 "schema_revision": (pose_schema_revision),
                 "content_hash": (pose_schema_content_hash),
+                **(
+                    {"definition": dict(schema_revision_row.definition_json)}
+                    if schema_revision_row.definition_json is not None
+                    else {}
+                ),
             },
             "truth_policy": ("scientist_verified_only"),
             "skipped_candidates_included": False,

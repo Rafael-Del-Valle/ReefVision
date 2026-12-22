@@ -1,5 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -11,6 +18,7 @@ vi.mock("../../api/client", async (importOriginal) => ({
   ...(await importOriginal<typeof api>()),
   getTrainingRuns: vi.fn(),
   cancelTrainingRun: vi.fn(),
+  retryJob: vi.fn(),
 }));
 
 const activeRun = {
@@ -234,6 +242,34 @@ describe("ProjectTrainingMonitor", () => {
     ).toHaveAttribute("value", "2");
   });
 
+  it("shows ReefPose losses and resumes a cancelled checkpoint", async () => {
+    const reefposeRun = {
+      ...activeRun,
+      id: "run-reefpose",
+      job_id: "job-reefpose",
+      provider_id: "reefpose",
+      architecture: "reefpose-s",
+      task: "pose",
+      status: "cancelled",
+      stage: "cancelled",
+      metrics: { validation_loss: 0.42, learning_rate: 0.0002 },
+      metrics_history: { train_loss: [0.8, 0.5], validation_loss: [0.7, 0.42] },
+      artifact_manifest: { resume_checkpoint_path: "runs/reefpose/last.pt" },
+    } as api.TrainingRun;
+    vi.mocked(api.getTrainingRuns).mockResolvedValue([reefposeRun]);
+    vi.mocked(api.retryJob).mockResolvedValue({
+      id: "job-reefpose",
+    } as api.JobRecord);
+
+    renderMonitor();
+    await screen.findByText(/reefpose.*reefpose-s/);
+    expect(screen.getByText("validation loss")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Resume run" }));
+    await waitFor(() =>
+      expect(api.retryJob).toHaveBeenCalledWith("job-reefpose"),
+    );
+  });
+
   it("shows real box, cls and dfl losses from epoch history before other metrics", async () => {
     vi.mocked(api.getTrainingRuns).mockResolvedValue([
       {
@@ -304,8 +340,6 @@ describe("ProjectTrainingMonitor", () => {
       stage: "training",
     });
 
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-
     renderMonitor();
 
     await screen.findByText("Swiftia detector");
@@ -316,6 +350,18 @@ describe("ProjectTrainingMonitor", () => {
       }),
     );
 
+    const decision = await screen.findByRole("alertdialog", {
+      name: "Cancel training run?",
+    });
+    expect(api.cancelTrainingRun).not.toHaveBeenCalled();
+    await userEvent.keyboard("{Escape}");
+    expect(decision).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Cancel run" }));
+    await userEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", {
+        name: "Cancel training run",
+      }),
+    );
     await waitFor(() =>
       expect(api.cancelTrainingRun).toHaveBeenCalledWith("run-active"),
     );

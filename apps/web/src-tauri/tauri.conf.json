@@ -2,8 +2,8 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "ReefVision",
   "mainBinaryName": "ReefVision",
-  "version": "1.0.3",
-  "identifier": "org.reefvision.desktop",
+  "version": "2.0.6",
+  "identifier": "org.reefvision.desktop.preview1",
   "build": {
     "beforeDevCommand": "npm run ui:dev -- --host 127.0.0.1 --port 5173",
     "beforeBuildCommand": "npm run ui:build",
@@ -17,23 +17,72 @@
         "title": "ReefVision",
         "width": 1440,
         "height": 960,
-        "minWidth": 1200,
-        "minHeight": 760,
+        "minWidth": 880,
+        "minHeight": 440,
         "resizable": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": [
+          "'self'"
+        ],
+        "script-src": [
+          "'self'"
+        ],
+        "style-src": [
+          "'self'",
+          "'unsafe-inline'"
+        ],
+        "connect-src": [
+          "'self'",
+          "ipc:",
+          "http://ipc.localhost",
+          "https://ipc.localhost",
+          "http://127.0.0.1:*",
+          "http://localhost:*",
+          "ws://127.0.0.1:*",
+          "ws://localhost:*"
+        ],
+        "img-src": [
+          "'self'",
+          "data:",
+          "blob:",
+          "http://127.0.0.1:*",
+          "http://localhost:*",
+          "https://tile.openstreetmap.org"
+        ],
+        "media-src": [
+          "'self'",
+          "blob:",
+          "http://127.0.0.1:*",
+          "http://localhost:*"
+        ],
+        "worker-src": [
+          "'self'",
+          "blob:"
+        ],
+        "object-src": [
+          "'none'"
+        ],
+        "frame-src": [
+          "'none'"
+        ],
+        "base-uri": [
+          "'none'"
+        ],
+        "form-action": [
+          "'self'"
+        ]
+      }
     }
   },
   "bundle": {
-    "active": true,
-    "targets": ["msi"],
+    "active": false,
+    "targets": [
+      "msi"
+    ],
     "shortDescription": "Local-first scientific image annotation and computer vision platform.",
-    "resources": {
-      "../../../.desktop/release-1.0.3/backend/": "backend/",
-      "../../../.desktop/release-1.0.3/bundled-models/": "bundled-models/"
-    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -42,12 +91,14 @@
     ],
     "windows": {
       "webviewInstallMode": {
-        "type": "offlineInstaller",
-        "silent": true
+        "type": "skip"
       },
       "wix": {
         "template": "windows/wix/main.wxs"
       }
-    }
+    },
+    "publisher": "Rafael Del Valle",
+    "copyright": "Copyright (C) 2026 Rafael Del Valle",
+    "license": "AGPL-3.0-only"
   }
 }

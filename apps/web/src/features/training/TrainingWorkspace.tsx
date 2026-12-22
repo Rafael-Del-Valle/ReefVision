@@ -3,19 +3,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   cancelTrainingRun,
-  compareExperiments,
   createTrainingDraft,
   createTrainingRun,
   deleteTrainingDraft,
   estimateTrainingTiling,
   getDatasetVersions,
-  getExperiments,
   getModels,
   getTrainingDraft,
   getTrainingProviderParameters,
   getTrainingRuns,
   getTrainingWorkspaceBootstrap,
   registerModelFromRun,
+  retryJob,
   runTrainingPreflight,
   type ModelCatalogEntry,
   type ModelCatalogTask,
@@ -25,12 +24,23 @@ import {
   type TrainingDraftSummary,
   type TrainingPreflight,
   type TrainingRun,
+  type TrainingWorkspaceBootstrapResponse,
   type TuningTrial,
   updateTrainingDraft,
 } from "../../api/client";
+import {
+  FirstStudyTraining,
+  type FirstStudyTrainingIntent,
+} from "./FirstStudyTraining";
+import { ExperimentComparisonPanel } from "./ExperimentComparisonPanel";
+import { RunHoldoutEvaluation } from "./RunHoldoutEvaluation";
 import { TaskCapabilityMatrix } from "./TaskCapabilityMatrix";
+import { useActionConfirmation } from "../../components/ui/ActionConfirmation";
 import { SegmentationEvaluationPanel } from "./SegmentationEvaluationPanel";
-import { TrainingRunDetail } from "./TrainingRunDetail";
+import {
+  trainingRegistrationLabel,
+  TrainingRunDetail,
+} from "./TrainingRunDetail";
 import { trainingRunsContainActive } from "./trainingRunState";
 
 type TrainingSection =
@@ -267,16 +277,27 @@ function applyDraftSummaryPatch(
 export function TrainingWorkspace({
   project,
   initialCatalogModelId,
+  initialDraftId,
+  initialRunId,
   onCatalogSelectionConsumed,
+  firstStudy,
+  onOpenPredictionWorkspace,
 }: {
   project: Project;
+  firstStudy?: FirstStudyTrainingIntent;
+  onOpenPredictionWorkspace?: (modelId: string) => void;
   initialCatalogModelId?: string | null;
+  initialDraftId?: string | null;
+  initialRunId?: string | null;
   onCatalogSelectionConsumed?: () => void;
 }) {
   const queryClient = useQueryClient();
+  const { confirm, confirmationDialog } = useActionConfirmation();
   const [activeSection, setActiveSection] =
     useState<TrainingSection>("new_run");
-  const [selectedDraftId, setSelectedDraftId] = useState<string>("");
+  const [selectedDraftId, setSelectedDraftId] = useState<string>(
+    initialDraftId ?? "",
+  );
   const [tilingEstimate, setTilingEstimate] = useState<{
     tile_count: number;
     positive_tile_count: number;
@@ -293,19 +314,25 @@ export function TrainingWorkspace({
       retained_annotation_count: number;
     }>;
   } | null>(null);
-  const [compareSelection, setCompareSelection] = useState<string[]>([]);
   const [selectedRunId, setSelectedRunId] = useState("");
+  useEffect(() => {
+    if (initialRunId) {
+      setSelectedRunId(initialRunId);
+      setActiveSection("runs");
+    }
+  }, [initialRunId]);
   const [runStatusFilter, setRunStatusFilter] = useState("");
   const [runSort, setRunSort] = useState("newest");
-  const [compareWarnings, setCompareWarnings] = useState<string[]>([]);
   const [draftSaveState, setDraftSaveState] = useState<
     "saved" | "unsaved" | "saving" | "error"
   >("saved");
   const [draftSaveMessage, setDraftSaveMessage] = useState<string | null>(null);
-  const draftSaveTimerRef = useRef<number | null>(null);
-  const pendingDraftPatchRef = useRef<Record<string, unknown>>({});
+  const draftSaveTimers = useRef(new Map<string, number>());
+  const pendingDraftPatches = useRef(
+    new Map<string, Record<string, unknown>>(),
+  );
   const pendingDraftIdRef = useRef<string | null>(null);
-  const lastSaveTokenRef = useRef(0);
+  const savingDraftIds = useRef(new Set<string>());
   const consumedCatalogSelectionRef = useRef<string | null>(null);
   const previousRunStatusesRef = useRef(new Map<string, string>());
 
@@ -324,11 +351,11 @@ export function TrainingWorkspace({
   const versions = useQuery({
     queryKey: ["dataset_versions", project.id],
     queryFn: ({ signal }) => getDatasetVersions(project.id, signal),
-    enabled: selectedDraftId.length > 0,
+    enabled: selectedDraftId.length > 0 || activeSection === "new_run",
   });
   const models = useQuery({
-    queryKey: ["models", project.id, "detector"],
-    queryFn: ({ signal }) => getModels(project.id, "detector", signal),
+    queryKey: ["models", project.id],
+    queryFn: ({ signal }) => getModels(project.id, undefined, signal),
     enabled: activeSection === "models" || activeSection === "runs",
   });
   const runs = useQuery({
@@ -339,11 +366,6 @@ export function TrainingWorkspace({
       trainingRunsContainActive(query.state.data as TrainingRun[] | undefined)
         ? 2000
         : false,
-  });
-  const experiments = useQuery({
-    queryKey: ["experiments", project.id],
-    queryFn: ({ signal }) => getExperiments(project.id, signal),
-    enabled: activeSection === "experiments",
   });
 
   useEffect(() => {
@@ -374,6 +396,8 @@ export function TrainingWorkspace({
   });
 
   const selectedDraft = selectedDraftQuery.data ?? null;
+  const trainingConfig = asRecord(selectedDraft?.training_config);
+  const optimizer = String(trainingConfig.optimizer ?? "auto");
   const trainingCatalogEntries = useMemo(
     () => (modelCatalog?.models ?? []).filter((item) => item.trainable),
     [modelCatalog?.models],
@@ -387,6 +411,17 @@ export function TrainingWorkspace({
     (selectedDraft?.catalog_model_id
       ? (catalogEntryById.get(selectedDraft.catalog_model_id) ?? null)
       : null) ?? null;
+  const registeredSeed =
+    selectedDraft?.initial_checkpoint_source === "registered_model"
+      ? selectedDraft.initial_checkpoint_model_id
+      : null;
+  const startingModelLabel =
+    selectedCatalogEntry?.display_name ??
+    (registeredSeed
+      ? (modelCatalog?.models.find(
+          (entry) => entry.resolved_model_id === registeredSeed,
+        )?.display_name ?? `Registered checkpoint ${registeredSeed}`)
+      : selectedDraft?.selected_preset || selectedDraft?.architecture);
   const architectureTrainingEntries = useMemo(
     () =>
       trainingCatalogEntries.filter(
@@ -503,16 +538,22 @@ export function TrainingWorkspace({
   });
 
   useEffect(() => {
-    if (workspaceBootstrap.data?.draft_summaries) {
-      queryClient.setQueryData(
-        ["training_draft_summaries", project.id],
-        workspaceBootstrap.data.draft_summaries,
-      );
-    }
-    if (workspaceBootstrap.data?.selected_draft) {
-      queryClient.setQueryData(
-        ["training_draft", workspaceBootstrap.data.selected_draft.id],
-        workspaceBootstrap.data.selected_draft,
+    const bootstrap = workspaceBootstrap.data;
+    if (!bootstrap) return;
+    queryClient.setQueryData<TrainingDraftSummary[]>(
+      ["training_draft_summaries", project.id],
+      (current) => {
+        const latest = new Map(current?.map((row) => [row.id, row]));
+        return bootstrap.draft_summaries.map(
+          (row) => latest.get(row.id) ?? row,
+        );
+      },
+    );
+    const initial = bootstrap.selected_draft;
+    if (initial) {
+      queryClient.setQueryData<TrainingDraft>(
+        ["training_draft", initial.id],
+        (current) => current ?? initial,
       );
     }
   }, [project.id, queryClient, workspaceBootstrap.data]);
@@ -529,6 +570,54 @@ export function TrainingWorkspace({
     workspaceBootstrap.data?.selected_draft?.id,
   ]);
 
+  async function updateDraftList(id: string, created: TrainingDraft | null) {
+    const bootstrapKey = ["training_workspace_bootstrap", project.id];
+    await queryClient.cancelQueries({ queryKey: bootstrapKey, exact: true });
+    const summariesKey = ["training_draft_summaries", project.id];
+    const snapshot =
+      queryClient.getQueryData<TrainingWorkspaceBootstrapResponse>(
+        bootstrapKey,
+      );
+    const rows =
+      queryClient.setQueryData<TrainingDraftSummary[]>(
+        summariesKey,
+        (current) => {
+          const others = (current ?? snapshot?.draft_summaries ?? []).filter(
+            (row) => row.id !== id,
+          );
+          return created ? [toDraftSummary(created), ...others] : others;
+        },
+      ) ?? [];
+    const bootstrap =
+      queryClient.setQueryData<TrainingWorkspaceBootstrapResponse>(
+        bootstrapKey,
+        (current) =>
+          current && {
+            ...current,
+            draft_summaries: rows,
+            selected_draft:
+              created ??
+              (current.selected_draft?.id === id
+                ? null
+                : current.selected_draft),
+          },
+      );
+    if (!bootstrap)
+      await queryClient.invalidateQueries({
+        queryKey: bootstrapKey,
+        exact: true,
+      });
+  }
+
+  async function selectCreatedDraft(created: TrainingDraft) {
+    setSelectedDraftId(created.id);
+    queryClient.setQueryData(["training_draft", created.id], created);
+    await updateDraftList(created.id, created);
+    setDraftSaveState("saved");
+    setDraftSaveMessage(null);
+    setActiveSection("new_run");
+  }
+
   const createDraftMutation = useMutation({
     mutationFn: (catalogModelId?: string) =>
       createTrainingDraft(project.id, {
@@ -536,17 +625,7 @@ export function TrainingWorkspace({
         run_name: `${project.slug}-train`,
         catalog_model_id: catalogModelId ?? null,
       }),
-    onSuccess: async (created) => {
-      setSelectedDraftId(created.id);
-      queryClient.setQueryData(["training_draft", created.id], created);
-      queryClient.setQueryData<TrainingDraftSummary[]>(
-        ["training_draft_summaries", project.id],
-        (current) => [toDraftSummary(created), ...(current ?? [])],
-      );
-      setDraftSaveState("saved");
-      setDraftSaveMessage(null);
-      setActiveSection("new_run");
-    },
+    onSuccess: selectCreatedDraft,
   });
 
   const applyTuningMutation = useMutation({
@@ -576,18 +655,11 @@ export function TrainingWorkspace({
         evaluation_config: run.evaluation_config,
         resource_limits: run.resource_limits,
       }),
-    onSuccess: (created) => {
-      setSelectedDraftId(created.id);
-      queryClient.setQueryData(["training_draft", created.id], created);
-      queryClient.setQueryData<TrainingDraftSummary[]>(
-        ["training_draft_summaries", project.id],
-        (current) => [toDraftSummary(created), ...(current ?? [])],
-      );
-      setActiveSection("new_run");
-    },
+    onSuccess: selectCreatedDraft,
   });
 
   const updateDraftMutation = useMutation({
+    scope: { id: `training-draft-writes-${project.id}` },
     mutationFn: ({
       draftId,
       patch,
@@ -600,18 +672,16 @@ export function TrainingWorkspace({
   const deleteDraftMutation = useMutation({
     mutationFn: (draftId: string) => deleteTrainingDraft(draftId),
     onSuccess: async (_, draftId) => {
-      if (draftSaveTimerRef.current !== null) {
-        window.clearTimeout(draftSaveTimerRef.current);
-        draftSaveTimerRef.current = null;
-      }
-      pendingDraftPatchRef.current = {};
+      window.clearTimeout(draftSaveTimers.current.get(draftId));
+      draftSaveTimers.current.delete(draftId);
+      pendingDraftPatches.current.delete(draftId);
       pendingDraftIdRef.current = null;
+      await updateDraftList(draftId, null);
       setSelectedDraftId("");
-      queryClient.removeQueries({ queryKey: ["training_draft"] });
-      queryClient.setQueryData<TrainingDraftSummary[]>(
-        ["training_draft_summaries", project.id],
-        (current) => current?.filter((draft) => draft.id !== draftId) ?? [],
-      );
+      queryClient.removeQueries({
+        queryKey: ["training_draft", draftId],
+        exact: true,
+      });
     },
   });
 
@@ -676,10 +746,13 @@ export function TrainingWorkspace({
       });
     },
   });
-
-  const compareExperimentsMutation = useMutation({
-    mutationFn: () => compareExperiments(compareSelection),
-    onSuccess: (result) => setCompareWarnings(result.warnings),
+  const resumeRunMutation = useMutation({
+    mutationFn: (jobId: string) => retryJob(jobId),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["training_runs", project.id],
+      });
+    },
   });
 
   const registerRunModelMutation = useMutation({
@@ -699,7 +772,10 @@ export function TrainingWorkspace({
       }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({
-        queryKey: ["models", project.id, "detector"],
+        queryKey: ["models", project.id],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["training_runs", project.id],
       });
       await queryClient.invalidateQueries({
         queryKey: ["training_workspace_bootstrap", project.id],
@@ -707,78 +783,64 @@ export function TrainingWorkspace({
     },
   });
 
-  async function flushPendingDraftSave() {
-    const draftId = pendingDraftIdRef.current;
-    const patch = pendingDraftPatchRef.current;
-    if (!draftId || Object.keys(patch).length === 0) {
-      return;
-    }
-    pendingDraftPatchRef.current = {};
-    if (draftSaveTimerRef.current !== null) {
-      window.clearTimeout(draftSaveTimerRef.current);
-      draftSaveTimerRef.current = null;
-    }
-    const saveToken = ++lastSaveTokenRef.current;
+  async function flushPendingDraftSave(draftId: string) {
+    const patch = pendingDraftPatches.current.get(draftId);
+    if (!patch || savingDraftIds.current.has(draftId)) return;
+    pendingDraftPatches.current.delete(draftId);
+    window.clearTimeout(draftSaveTimers.current.get(draftId));
+    draftSaveTimers.current.delete(draftId);
+    savingDraftIds.current.add(draftId);
     setDraftSaveState("saving");
     setDraftSaveMessage(null);
     try {
       const saved = await updateDraftMutation.mutateAsync({ draftId, patch });
-      queryClient.setQueryData(["training_draft", draftId], saved);
+      const pending = pendingDraftPatches.current.get(draftId);
+      const latest = pending ? applyDraftPatch(saved, pending) : saved;
+      queryClient.setQueryData(["training_draft", draftId], latest);
       queryClient.setQueryData<TrainingDraftSummary[]>(
         ["training_draft_summaries", project.id],
         (current) =>
           current?.map((draft) =>
-            draft.id === draftId ? toDraftSummary(saved) : draft,
+            draft.id === draftId ? toDraftSummary(latest) : draft,
           ) ?? [],
       );
-      if (
-        pendingDraftIdRef.current === draftId &&
-        Object.keys(pendingDraftPatchRef.current).length > 0
-      ) {
-        setDraftSaveState("unsaved");
-        scheduleDraftSave();
-        return;
-      }
-      if (lastSaveTokenRef.current === saveToken) {
-        setDraftSaveState("saved");
+      if (pending) scheduleDraftSave(draftId);
+      if (pendingDraftIdRef.current === draftId) {
+        setDraftSaveState(pending ? "unsaved" : "saved");
         setDraftSaveMessage(null);
       }
     } catch (error) {
-      pendingDraftPatchRef.current = {
+      pendingDraftPatches.current.set(draftId, {
         ...patch,
-        ...pendingDraftPatchRef.current,
-      };
+        ...pendingDraftPatches.current.get(draftId),
+      });
+      if (pendingDraftIdRef.current !== draftId) return;
       setDraftSaveState("error");
       setDraftSaveMessage(
         error instanceof Error ? error.message : "Draft save failed",
       );
+    } finally {
+      savingDraftIds.current.delete(draftId);
     }
   }
 
-  function scheduleDraftSave() {
-    if (draftSaveTimerRef.current !== null) {
-      window.clearTimeout(draftSaveTimerRef.current);
-    }
-    draftSaveTimerRef.current = window.setTimeout(() => {
-      void flushPendingDraftSave();
-    }, 350);
+  function scheduleDraftSave(draftId: string) {
+    window.clearTimeout(draftSaveTimers.current.get(draftId));
+    draftSaveTimers.current.set(
+      draftId,
+      window.setTimeout(() => {
+        void flushPendingDraftSave(draftId);
+      }, 350),
+    );
   }
 
   function patchDraft(patch: Record<string, unknown>) {
-    if (!selectedDraft) {
-      return;
-    }
-    if (
-      pendingDraftIdRef.current &&
-      pendingDraftIdRef.current !== selectedDraft.id
-    ) {
-      void flushPendingDraftSave();
-    }
+    if (!selectedDraft) return;
     pendingDraftIdRef.current = selectedDraft.id;
-    pendingDraftPatchRef.current = {
-      ...pendingDraftPatchRef.current,
+    pendingDraftPatches.current.set(selectedDraft.id, {
+      ...pendingDraftPatches.current.get(selectedDraft.id),
       ...patch,
-    };
+    });
     queryClient.setQueryData<TrainingDraft>(
       ["training_draft", selectedDraft.id],
       (current) => (current ? applyDraftPatch(current, patch) : current),
@@ -794,7 +856,7 @@ export function TrainingWorkspace({
     );
     setDraftSaveState("unsaved");
     setDraftSaveMessage(null);
-    scheduleDraftSave();
+    scheduleDraftSave(selectedDraft.id);
   }
 
   function applyCatalogSelection(entry: ModelCatalogEntry) {
@@ -864,6 +926,24 @@ export function TrainingWorkspace({
     }
   }
 
+  function currentConfig(
+    key:
+      | "training_config"
+      | "tiling_config"
+      | "tuning_config"
+      | "evaluation_config"
+      | "resource_limits",
+  ) {
+    const latest =
+      selectedDraft &&
+      (queryClient.getQueryData<TrainingDraft>([
+        "training_draft",
+        selectedDraft.id,
+      ]) ??
+        selectedDraft);
+    return asRecord(latest?.[key]);
+  }
+
   function patchConfig(
     configKey:
       | "tiling_config"
@@ -877,9 +957,28 @@ export function TrainingWorkspace({
     if (!selectedDraft) {
       return;
     }
-    const current = asRecord(selectedDraft[configKey]);
+    const current = currentConfig(configKey);
     patchDraft({ [configKey]: { ...current, [key]: value } });
   }
+
+  const essentialFields = (
+    [
+      ["epochs", "Epochs", 50],
+      ["batch", "Batch size", 8],
+      ["imgsz", "Image size (px)", 640],
+    ] as const
+  ).map(([key, label, fallback]) => (
+    <label key={key}>
+      {label}
+      <input
+        type="number"
+        value={numberValue(trainingConfig[key], fallback)}
+        onChange={(event) =>
+          patchConfig("training_config", key, Number(event.target.value))
+        }
+      />
+    </label>
+  ));
 
   const visibleRuns = useMemo(() => {
     const filtered = (runs.data ?? []).filter(
@@ -894,26 +993,38 @@ export function TrainingWorkspace({
   }, [runSort, runStatusFilter, runs.data]);
   const selectedRun =
     visibleRuns.find((run) => run.id === selectedRunId) ??
-    visibleRuns[0] ??
+    (initialRunId && selectedRunId === initialRunId ? null : visibleRuns[0]) ??
     null;
+  const requiresDraft = !["runs", "experiments", "models"].includes(
+    activeSection,
+  );
 
   const registeredRunModels = useMemo(() => {
-    const mapped = new Map<string, ModelRegistration>();
+    const legacy = new Map<string, ModelRegistration>();
+    const byId = new Map(models.data?.map((model) => [model.id, model]));
     models.data?.forEach((model) => {
       const runId = stringValue(
         asRecord(model.metadata_json).source_training_run_id,
       );
       if (runId) {
-        mapped.set(runId, model);
+        legacy.set(runId, model);
       }
     });
+    const mapped = new Map<string, ModelRegistration>();
+    for (const run of runs.data ?? []) {
+      const registered =
+        run.registered_model_id === undefined
+          ? legacy.get(run.id)
+          : byId.get(run.registered_model_id ?? "");
+      if (registered) mapped.set(run.id, registered);
+    }
     return mapped;
-  }, [models.data]);
+  }, [models.data, runs.data]);
 
   useEffect(
     () => () => {
-      if (draftSaveTimerRef.current !== null) {
-        window.clearTimeout(draftSaveTimerRef.current);
+      for (const draftId of pendingDraftPatches.current.keys()) {
+        void flushPendingDraftSave(draftId);
       }
     },
     [],
@@ -921,6 +1032,7 @@ export function TrainingWorkspace({
 
   return (
     <section className="gallery-panel training-panel">
+      {confirmationDialog}
       <div className="section-heading gallery-heading">
         <div>
           <p className="eyebrow">Pinned-provider workflow</p>
@@ -1000,7 +1112,15 @@ export function TrainingWorkspace({
         </aside>
 
         <div className="training-content">
-          {selectedDraftId &&
+          {registerRunModelMutation.error &&
+            (activeSection === "runs" || activeSection === "models") && (
+              <p className="form-error" role="alert">
+                Model registration failed.{" "}
+                {registerRunModelMutation.error.message}
+              </p>
+            )}
+          {requiresDraft &&
+            selectedDraftId &&
             !selectedDraft &&
             selectedDraftQuery.isPending && (
               <div className="empty-state">
@@ -1011,20 +1131,39 @@ export function TrainingWorkspace({
                 </p>
               </div>
             )}
-          {selectedDraftId && selectedDraftQuery.error && (
+          {requiresDraft && selectedDraftId && selectedDraftQuery.error && (
             <div className="empty-state">
               <h4>Training draft unavailable</h4>
               <p>{selectedDraftQuery.error.message}</p>
             </div>
           )}
-          {!selectedDraft && !selectedDraftId && (
-            <div className="empty-state">
-              <h4>No training draft selected</h4>
-              <p>
-                Create a draft to start configuring an immutable training run.
-              </p>
-            </div>
-          )}
+          {activeSection === "new_run" &&
+            (!firstStudy ||
+              !selectedDraft ||
+              selectedDraft.dataset_version_id !==
+                firstStudy.datasetVersionId ||
+              selectedDraft.task !== firstStudy.task ||
+              (selectedDraft.initial_checkpoint_model_id ?? null) !==
+                (firstStudy.initialModelId ?? null)) && (
+              <FirstStudyTraining
+                projectId={project.id}
+                versions={versions.data ?? []}
+                entries={modelCatalog?.models ?? []}
+                firstStudy={firstStudy}
+                onDraft={selectCreatedDraft}
+              />
+            )}
+          {requiresDraft &&
+            !selectedDraft &&
+            !selectedDraftId &&
+            !firstStudy && (
+              <div className="empty-state">
+                <h4>No training draft selected</h4>
+                <p>
+                  Create a draft to start configuring an immutable training run.
+                </p>
+              </div>
+            )}
 
           {selectedDraft && (
             <>
@@ -1040,60 +1179,56 @@ export function TrainingWorkspace({
                   Dataset: {selectedVersion?.name ?? "Unselected"}
                 </div>
                 <div className="status-chip">
-                  Model:{" "}
-                  {selectedCatalogEntry?.display_name ??
-                    selectedDraft.selected_preset ??
-                    selectedDraft.architecture ??
-                    "Unselected"}
+                  Model: {startingModelLabel ?? "Unselected"}
                 </div>
               </div>
 
               {activeSection === "new_run" && (
                 <div className="training-card-grid">
-                  <TaskCapabilityMatrix />
                   <article className="system-card">
-                    <h4>Run identity</h4>
-                    <label>
-                      Draft name
-                      <input
-                        value={selectedDraft.name}
-                        onChange={(event) =>
-                          patchDraft({ name: event.target.value })
-                        }
-                      />
-                    </label>
-                    <label>
-                      Run name
-                      <input
-                        value={selectedDraft.run_name ?? ""}
-                        onChange={(event) =>
-                          patchDraft({ run_name: event.target.value })
-                        }
-                      />
-                    </label>
-                    <label>
-                      Notes
-                      <textarea
-                        value={selectedDraft.notes ?? ""}
-                        onChange={(event) =>
-                          patchDraft({ notes: event.target.value })
-                        }
-                      />
-                    </label>
-                    <label>
-                      Random seed
-                      <input
-                        type="number"
-                        value={selectedDraft.random_seed ?? 11}
-                        onChange={(event) =>
-                          patchDraft({
-                            random_seed: Number(event.target.value),
-                          })
-                        }
-                      />
-                    </label>
+                    <h4>Basic settings</h4>
+                    <div className="training-form-grid">
+                      <label>
+                        Frozen dataset
+                        <select
+                          value={selectedDraft.dataset_version_id ?? ""}
+                          onChange={(event) =>
+                            patchDraft({
+                              dataset_version_id: event.target.value || null,
+                            })
+                          }
+                        >
+                          <option value="">Select dataset version</option>
+                          {versions.data?.map((version) => (
+                            <option key={version.id} value={version.id}>
+                              v{version.version_number} · {version.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {essentialFields}
+                      <label>
+                        Device
+                        <select
+                          value={selectedDraft.device}
+                          onChange={(event) =>
+                            patchDraft({ device: event.target.value })
+                          }
+                        >
+                          <option value="auto">Auto</option>
+                          <option value="cpu">CPU</option>
+                          <option value="cuda">CUDA</option>
+                        </select>
+                      </label>
+                    </div>
+                    <button
+                      className="secondary"
+                      type="button"
+                      onClick={() => setActiveSection("hyperparameters")}
+                    >
+                      Advanced settings
+                    </button>
                   </article>
-
                   <article className="system-card">
                     <h4>Task-first model selection</h4>
                     <p className="annotation-helper">
@@ -1327,20 +1462,50 @@ export function TrainingWorkspace({
                   </article>
 
                   <article className="system-card">
-                    <h4>Review and start</h4>
+                    <h4>Run identity</h4>
                     <label>
-                      Device
-                      <select
-                        value={selectedDraft.device}
+                      Draft name
+                      <input
+                        value={selectedDraft.name}
                         onChange={(event) =>
-                          patchDraft({ device: event.target.value })
+                          patchDraft({ name: event.target.value })
                         }
-                      >
-                        <option value="auto">Auto</option>
-                        <option value="cpu">CPU</option>
-                        <option value="cuda">CUDA</option>
-                      </select>
+                      />
                     </label>
+                    <label>
+                      Run name
+                      <input
+                        value={selectedDraft.run_name ?? ""}
+                        onChange={(event) =>
+                          patchDraft({ run_name: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Notes
+                      <textarea
+                        value={selectedDraft.notes ?? ""}
+                        onChange={(event) =>
+                          patchDraft({ notes: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Random seed
+                      <input
+                        type="number"
+                        value={selectedDraft.random_seed ?? 11}
+                        onChange={(event) =>
+                          patchDraft({
+                            random_seed: Number(event.target.value),
+                          })
+                        }
+                      />
+                    </label>
+                  </article>
+
+                  <article className="system-card">
+                    <h4>Review and start</h4>
                     <label>
                       Precision
                       <select
@@ -1374,11 +1539,7 @@ export function TrainingWorkspace({
                       </div>
                       <div className="annotation-selection-row">
                         <strong>Model</strong>
-                        <span>
-                          {selectedCatalogEntry?.display_name ??
-                            selectedDraft.architecture ??
-                            "Select a model"}
-                        </span>
+                        <span>{startingModelLabel ?? "Select a model"}</span>
                       </div>
                       <div className="annotation-selection-row">
                         <strong>Epochs</strong>
@@ -1457,6 +1618,10 @@ export function TrainingWorkspace({
                       </p>
                     )}
                   </article>
+                  <details className="system-card">
+                    <summary>Task and provider capabilities</summary>
+                    <TaskCapabilityMatrix />
+                  </details>
                 </div>
               )}
 
@@ -1729,25 +1894,18 @@ export function TrainingWorkspace({
               {activeSection === "hyperparameters" && (
                 <div className="training-card-grid">
                   <article className="system-card">
-                    <h4>Guided controls</h4>
+                    <div className="section-heading">
+                      <h4>Advanced settings</h4>
+                      <button
+                        className="secondary"
+                        type="button"
+                        onClick={() => setActiveSection("new_run")}
+                      >
+                        Back to basic settings
+                      </button>
+                    </div>
                     <div className="training-form-grid">
-                      <label>
-                        Epochs
-                        <input
-                          type="number"
-                          value={numberValue(
-                            asRecord(selectedDraft.training_config).epochs,
-                            50,
-                          )}
-                          onChange={(event) =>
-                            patchConfig(
-                              "training_config",
-                              "epochs",
-                              Number(event.target.value),
-                            )
-                          }
-                        />
-                      </label>
+                      {essentialFields}
                       <label>
                         Patience
                         <input
@@ -1766,59 +1924,52 @@ export function TrainingWorkspace({
                         />
                       </label>
                       <label>
-                        Batch
-                        <input
-                          type="number"
-                          value={numberValue(
-                            asRecord(selectedDraft.training_config).batch,
-                            8,
-                          )}
-                          onChange={(event) =>
-                            patchConfig(
-                              "training_config",
-                              "batch",
-                              Number(event.target.value),
-                            )
-                          }
-                        />
-                      </label>
-                      <label>
-                        Image size
-                        <input
-                          type="number"
-                          value={numberValue(
-                            asRecord(selectedDraft.training_config).imgsz,
-                            640,
-                          )}
-                          onChange={(event) =>
-                            patchConfig(
-                              "training_config",
-                              "imgsz",
-                              Number(event.target.value),
-                            )
-                          }
-                        />
-                      </label>
-                      <label>
                         Optimizer
                         <select
-                          value={String(
-                            asRecord(selectedDraft.training_config).optimizer ??
-                              "auto",
-                          )}
-                          onChange={(event) =>
-                            patchConfig(
-                              "training_config",
-                              "optimizer",
-                              event.target.value,
-                            )
-                          }
+                          value={optimizer}
+                          onChange={(event) => {
+                            const next: Record<string, unknown> = {
+                              ...currentConfig("training_config"),
+                              optimizer: event.target.value,
+                            };
+                            if (event.target.value === "auto") delete next.lr0;
+                            patchDraft({ training_config: next });
+                          }}
                         >
                           <option value="auto">Auto</option>
                           <option value="SGD">SGD</option>
                           <option value="Adam">Adam</option>
                           <option value="AdamW">AdamW</option>
                         </select>
+                      </label>
+                      <label>
+                        Initial learning rate (lr0)
+                        <input
+                          key={selectedDraft.id + optimizer}
+                          type="number"
+                          step="any"
+                          min="0.00001"
+                          max="0.1"
+                          disabled={optimizer === "auto"}
+                          placeholder={
+                            optimizer === "auto"
+                              ? "Automatic"
+                              : "Provider default"
+                          }
+                          defaultValue={
+                            typeof trainingConfig.lr0 === "number"
+                              ? trainingConfig.lr0
+                              : ""
+                          }
+                          onChange={(event) => {
+                            const next = {
+                              ...currentConfig("training_config"),
+                            };
+                            if (event.target.value === "") delete next.lr0;
+                            else next.lr0 = event.target.valueAsNumber;
+                            patchDraft({ training_config: next });
+                          }}
+                        />
                       </label>
                       <label>
                         Workers
@@ -2015,258 +2166,245 @@ export function TrainingWorkspace({
                   </article>
                 </div>
               )}
+            </>
+          )}
 
-              {activeSection === "runs" && (
-                <div className="training-card-grid">
-                  <article className="system-card">
-                    <div className="section-heading">
-                      <div>
-                        <p className="eyebrow">History</p>
-                        <h4>Active and completed runs</h4>
-                      </div>
-                      <span>{visibleRuns.length} shown</span>
-                    </div>
-                    <div className="training-run-filters">
-                      <label>
-                        Status
-                        <select
-                          value={runStatusFilter}
-                          onChange={(event) =>
-                            setRunStatusFilter(event.target.value)
-                          }
-                        >
-                          <option value="">All states</option>
-                          <option value="queued">Queued</option>
-                          <option value="training">Training</option>
-                          <option value="tuning">Tuning</option>
-                          <option value="completed">Completed</option>
-                          <option value="failed">Failed</option>
-                          <option value="cancelled">Cancelled</option>
-                        </select>
-                      </label>
-                      <label>
-                        Order
-                        <select
-                          value={runSort}
-                          onChange={(event) => setRunSort(event.target.value)}
-                        >
-                          <option value="newest">Newest first</option>
-                          <option value="oldest">Oldest first</option>
-                        </select>
-                      </label>
-                    </div>
-                    {!runs.data?.length && (
-                      <p className="system-subtle">
-                        No training runs have been launched yet.
-                      </p>
-                    )}
-                    <div className="training-run-list">
-                      {visibleRuns.map((run) => (
-                        <button
-                          key={run.id}
-                          type="button"
-                          className={`system-record-card training-run-card ${selectedRun?.id === run.id ? "selected" : ""}`}
-                          onClick={() => setSelectedRunId(run.id)}
-                        >
-                          <div className="section-heading">
-                            <div>
-                              <strong>{run.run_name}</strong>
-                              <p className="system-subtle">
-                                {run.provider_id} | {run.architecture}
-                              </p>
-                            </div>
-                            <span className="status-chip">
-                              {run.status} / {run.stage}
-                            </span>
-                          </div>
-                          <small>
-                            Progress {run.progress_epoch}/
-                            {run.progress_total_epochs}
-                          </small>
-                          <progress
-                            value={run.progress_epoch}
-                            max={Math.max(run.progress_total_epochs, 1)}
-                            aria-label={`${run.run_name} progress`}
-                          />
-                          {run.error_message && (
-                            <p className="form-error">{run.error_message}</p>
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  </article>
-                  {selectedRun ? (
-                    <TrainingRunDetail
-                      run={selectedRun}
-                      registeredName={
-                        registeredRunModels.get(selectedRun.id)?.display_name
-                      }
-                      registering={
-                        registerRunModelMutation.isPending &&
-                        registerRunModelMutation.variables?.runId ===
-                          selectedRun.id
-                      }
-                      onCancel={() => {
-                        if (
-                          window.confirm(
-                            `Cancel training run ${selectedRun.run_name}? Safely written artifacts will be retained.`,
-                          )
-                        )
-                          cancelRunMutation.mutate(selectedRun.id);
-                      }}
-                      onRegister={() =>
-                        registerRunModelMutation.mutate({
-                          runId: selectedRun.id,
-                          displayName: `${selectedRun.run_name} best`,
-                          notes: selectedRun.notes ?? undefined,
-                        })
-                      }
-                      onApplyBest={(trial) =>
-                        applyTuningMutation.mutate({ run: selectedRun, trial })
-                      }
-                    />
-                  ) : (
-                    <article className="system-card">
-                      <h4>Run detail</h4>
-                      <p className="system-subtle">
-                        Select a run to inspect progress, metrics, checkpoints,
-                        artifacts, and provenance.
-                      </p>
-                    </article>
-                  )}
+          {activeSection === "runs" && (
+            <div className="training-card-grid">
+              <article className="system-card">
+                <div className="section-heading">
+                  <div>
+                    <p className="eyebrow">History</p>
+                    <h4>Active and completed runs</h4>
+                  </div>
+                  <span>{visibleRuns.length} shown</span>
                 </div>
-              )}
-
-              {activeSection === "experiments" && (
-                <div className="training-card-grid">
-                  <article className="system-card">
-                    <h4>Experiments</h4>
-                    {!experiments.data?.length && (
-                      <p className="system-subtle">
-                        Completed runs create experiments for comparison.
-                      </p>
-                    )}
-                    <div className="training-run-list">
-                      {experiments.data?.map((experiment) => (
-                        <label
-                          key={experiment.id}
-                          className="system-record-card training-compare-card"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={compareSelection.includes(experiment.id)}
-                            onChange={(event) => {
-                              setCompareSelection((current) =>
-                                event.target.checked
-                                  ? [...current, experiment.id].slice(-4)
-                                  : current.filter(
-                                      (item) => item !== experiment.id,
-                                    ),
-                              );
-                            }}
-                          />
-                          <strong>{experiment.architecture}</strong>
-                          <small>{experiment.provider_id}</small>
-                          {Object.entries(experiment.summary_metrics_json)
-                            .slice(0, 4)
-                            .map(([key, value]) => (
-                              <span key={key}>
-                                {metricLabel(key)}: {String(value)}
-                              </span>
-                            ))}
-                        </label>
-                      ))}
-                    </div>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => compareExperimentsMutation.mutate()}
-                      disabled={compareSelection.length < 2}
+                <div className="training-run-filters">
+                  <label>
+                    Status
+                    <select
+                      value={runStatusFilter}
+                      onChange={(event) =>
+                        setRunStatusFilter(event.target.value)
+                      }
                     >
-                      Compare selected experiments
-                    </button>
-                    {compareWarnings.length > 0 && (
-                      <ul className="system-details">
-                        {compareWarnings.map((warning) => (
-                          <li key={warning}>{warning}</li>
-                        ))}
-                      </ul>
-                    )}
-                  </article>
+                      <option value="">All states</option>
+                      <option value="queued">Queued</option>
+                      <option value="training">Training</option>
+                      <option value="tuning">Tuning</option>
+                      <option value="completed">Completed</option>
+                      <option value="failed">Failed</option>
+                      <option value="cancelled">Cancelled</option>
+                    </select>
+                  </label>
+                  <label>
+                    Order
+                    <select
+                      value={runSort}
+                      onChange={(event) => setRunSort(event.target.value)}
+                    >
+                      <option value="newest">Newest first</option>
+                      <option value="oldest">Oldest first</option>
+                    </select>
+                  </label>
                 </div>
-              )}
-
-              {activeSection === "models" && (
-                <div className="training-card-grid">
-                  <SegmentationEvaluationPanel project={project} />
-                  <article className="system-card">
-                    <h4>Run artifacts</h4>
-                    <p className="system-subtle">
-                      Completed runs keep their best checkpoint paths and
-                      experiment lineage here. Registration is explicit, so a
-                      completed run stays separate from the active model
-                      registry until you choose to register it.
-                    </p>
-                    <div className="training-run-list">
-                      {runs.data
-                        ?.filter((run) => run.result_checkpoint_path)
-                        .map((run) => (
-                          <div key={run.id} className="system-record-card">
-                            <strong>{run.run_name}</strong>
-                            <small>{run.result_checkpoint_path}</small>
-                            <span>
-                              Dataset checksum:{" "}
-                              {run.dataset_manifest_sha256.slice(0, 12)}...
-                            </span>
-                            <span>Status: {run.status}</span>
-                            {registeredRunModels.get(run.id) ? (
-                              <span>
-                                Registered as{" "}
-                                {registeredRunModels.get(run.id)?.display_name}
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                className="secondary"
-                                onClick={() =>
-                                  registerRunModelMutation.mutate({
-                                    runId: run.id,
-                                    displayName: `${run.run_name} best`,
-                                    notes: run.notes ?? undefined,
-                                  })
-                                }
-                                disabled={
-                                  run.status !== "completed" ||
-                                  registerRunModelMutation.isPending
-                                }
-                              >
-                                {registerRunModelMutation.isPending &&
-                                registerRunModelMutation.variables?.runId ===
-                                  run.id
-                                  ? "Registering..."
-                                  : "Register as detector model"}
-                              </button>
-                            )}
-                          </div>
-                        ))}
-                    </div>
-                  </article>
-
-                  <article className="system-card">
-                    <h4>Registered detector models</h4>
-                    <div className="training-run-list">
-                      {models.data?.map((model) => (
-                        <div key={model.id} className="system-record-card">
-                          <strong>{model.display_name}</strong>
-                          <small>{model.provider_name}</small>
-                          <span>{model.source_filename}</span>
+                {!runs.data?.length && (
+                  <p className="system-subtle">
+                    No training runs have been launched yet.
+                  </p>
+                )}
+                <div className="training-run-list">
+                  {visibleRuns.map((run) => (
+                    <button
+                      key={run.id}
+                      type="button"
+                      className={`system-record-card training-run-card ${selectedRun?.id === run.id ? "selected" : ""}`}
+                      onClick={() => setSelectedRunId(run.id)}
+                    >
+                      <div className="section-heading">
+                        <div>
+                          <strong>{run.run_name}</strong>
+                          <p className="system-subtle">
+                            {run.provider_id} | {run.architecture}
+                          </p>
                         </div>
-                      ))}
-                    </div>
-                  </article>
+                        <span className="status-chip">
+                          {run.status} / {run.stage}
+                        </span>
+                      </div>
+                      <small>
+                        Progress {run.progress_epoch}/
+                        {run.progress_total_epochs}
+                      </small>
+                      <progress
+                        value={run.progress_epoch}
+                        max={Math.max(run.progress_total_epochs, 1)}
+                        aria-label={`${run.run_name} progress`}
+                      />
+                      {run.error_message && (
+                        <p className="form-error">{run.error_message}</p>
+                      )}
+                    </button>
+                  ))}
                 </div>
+              </article>
+              {selectedRun ? (
+                <>
+                  {registeredRunModels.has(selectedRun.id) &&
+                    selectedRun.dataset_version_id &&
+                    (selectedRun.task === "detect" ||
+                      selectedRun.task === "segment") && (
+                      <RunHoldoutEvaluation
+                        key={selectedRun.id}
+                        projectId={project.id}
+                        modelId={registeredRunModels.get(selectedRun.id)!.id}
+                        modelName={
+                          registeredRunModels.get(selectedRun.id)?.display_name
+                        }
+                        frozenVersion={versions.data?.find(
+                          (v) => v.id === selectedRun.dataset_version_id,
+                        )}
+                        datasetVersionId={selectedRun.dataset_version_id}
+                        task={selectedRun.task}
+                        onPredict={onOpenPredictionWorkspace}
+                      />
+                    )}
+                  <TrainingRunDetail
+                    run={selectedRun}
+                    registeredName={
+                      registeredRunModels.get(selectedRun.id)?.display_name
+                    }
+                    registering={
+                      registerRunModelMutation.isPending &&
+                      registerRunModelMutation.variables?.runId ===
+                        selectedRun.id
+                    }
+                    onCancel={async () => {
+                      if (
+                        await confirm({
+                          title: "Cancel training run?",
+                          message: `Stop “${selectedRun.run_name}”? Safely written artifacts will be retained.`,
+                          confirmLabel: "Cancel training run",
+                          destructive: true,
+                        })
+                      ) {
+                        cancelRunMutation.mutate(selectedRun.id);
+                      }
+                    }}
+                    onRegister={() =>
+                      registerRunModelMutation.mutate({
+                        runId: selectedRun.id,
+                        displayName: `${selectedRun.run_name} best`,
+                        notes: selectedRun.notes ?? undefined,
+                      })
+                    }
+                    resuming={
+                      resumeRunMutation.isPending &&
+                      resumeRunMutation.variables === selectedRun.job_id
+                    }
+                    onResume={
+                      selectedRun.job_id
+                        ? () =>
+                            resumeRunMutation.mutate(
+                              selectedRun.job_id as string,
+                            )
+                        : undefined
+                    }
+                    onApplyBest={(trial) =>
+                      applyTuningMutation.mutate({ run: selectedRun, trial })
+                    }
+                  />
+                </>
+              ) : (
+                <article className="system-card">
+                  <h4>Run detail</h4>
+                  <p className="system-subtle">
+                    Select a run to inspect progress, metrics, checkpoints,
+                    artifacts, and provenance.
+                  </p>
+                </article>
               )}
+            </div>
+          )}
 
+          <ExperimentComparisonPanel
+            key={project.id}
+            projectId={project.id}
+            active={activeSection === "experiments"}
+          />
+
+          {activeSection === "models" && (
+            <div className="training-card-grid">
+              <SegmentationEvaluationPanel project={project} />
+              <article className="system-card">
+                <h4>Run artifacts</h4>
+                <p className="system-subtle">
+                  Completed runs keep their best checkpoint paths and experiment
+                  lineage here. Registration is explicit, so a completed run
+                  stays separate from the active model registry until you choose
+                  to register it.
+                </p>
+                <div className="training-run-list">
+                  {runs.data
+                    ?.filter((run) => run.result_checkpoint_path)
+                    .map((run) => (
+                      <div key={run.id} className="system-record-card">
+                        <strong>{run.run_name}</strong>
+                        <small>{run.result_checkpoint_path}</small>
+                        <span>
+                          Dataset checksum:{" "}
+                          {run.dataset_manifest_sha256.slice(0, 12)}...
+                        </span>
+                        <span>Status: {run.status}</span>
+                        {registeredRunModels.get(run.id) ? (
+                          <span>
+                            Registered as{" "}
+                            {registeredRunModels.get(run.id)?.display_name}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="secondary"
+                            onClick={() =>
+                              registerRunModelMutation.mutate({
+                                runId: run.id,
+                                displayName: `${run.run_name} best`,
+                                notes: run.notes ?? undefined,
+                              })
+                            }
+                            disabled={
+                              run.status !== "completed" ||
+                              registerRunModelMutation.isPending
+                            }
+                          >
+                            {registerRunModelMutation.isPending &&
+                            registerRunModelMutation.variables?.runId === run.id
+                              ? "Registering..."
+                              : trainingRegistrationLabel(run.task)}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                </div>
+              </article>
+
+              <article className="system-card">
+                <h4>Registered project models</h4>
+                <div className="training-run-list">
+                  {models.data?.map((model) => (
+                    <div key={model.id} className="system-record-card">
+                      <strong>{model.display_name}</strong>
+                      <small>{model.provider_name}</small>
+                      <span>{model.source_filename}</span>
+                    </div>
+                  ))}
+                </div>
+              </article>
+            </div>
+          )}
+
+          {selectedDraft && (
+            <>
               {(preflight?.warnings.length ?? 0) > 0 && (
                 <div className="system-card">
                   <h4>Preflight warnings</h4>

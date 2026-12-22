@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { beforeAll, beforeEach, expect, it, vi } from "vitest";
 
@@ -210,6 +211,12 @@ it.each(["raster", "boxes"] as const)(
     await mountEnhancedWithFill();
     navigateEnhanced(destination);
     await screen.findByText("Save unavailable");
+    const confirmation = await screen.findByRole("alertdialog", {
+      name: "Discard mask edits?",
+    });
+    fireEvent.click(
+      within(confirmation).getByRole("button", { name: "Cancel" }),
+    );
     expect(screen.getByTestId("enhanced-annotation-editor")).toHaveAttribute(
       "data-active-annotation-type",
       "masks",
@@ -382,17 +389,137 @@ it("requires an active class before filling", async () => {
   expect(screen.getByTestId("activate-polygon-fill-tool")).toBeDisabled();
 });
 
+it("uses newly available mask classes without resetting the current draft", async () => {
+  vi.mocked(getAnnotationSession).mockResolvedValue(session("image-1", false));
+  const { queryClient } = await mount();
+  const fill = screen.getByTestId("activate-polygon-fill-tool");
+  expect(fill).toBeDisabled();
+  const key = ["annotation-session", "project-1", "image-1"];
+  const updated = session();
+  act(() => queryClient.setQueryData(key, updated));
+  await waitFor(() => expect(fill).toBeEnabled());
+  fireEvent.click(fill);
+  seed();
+  await screen.findByText("1 masks");
+  act(() =>
+    queryClient.setQueryData(key, {
+      ...updated,
+      label_classes: updated.label_classes.map((label) => ({
+        ...label,
+        is_active: false,
+      })),
+    }),
+  );
+  await waitFor(() => expect(fill).toBeDisabled());
+  expect(screen.getByRole("button", { name: /Coral/ })).toBeDisabled();
+  expect(screen.getByText("1 masks")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
+});
+
+it("leaves after an acknowledged save even before React commits the response", async () => {
+  const saved = {
+    ...session(),
+    image: { ...session().image, annotation_revision: 1 },
+  };
+  vi.mocked(saveAnnotations)
+    .mockResolvedValueOnce(saved)
+    .mockRejectedValue(new Error("Annotation revision conflict"));
+  const { queryClient } = await mount();
+  fireEvent.click(screen.getByTestId("activate-polygon-fill-tool"));
+  seed();
+  await screen.findByText("1 masks");
+  let acknowledgeInvalidate!: () => void;
+  const invalidated = new Promise<void>((r) => {
+    acknowledgeInvalidate = r;
+  });
+  vi.spyOn(queryClient, "invalidateQueries").mockImplementation(
+    async (options) => {
+      if (options?.queryKey?.includes("mask-measurements"))
+        acknowledgeInvalidate();
+    },
+  );
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Save now" }));
+    await invalidated;
+    // Let the request settle inside one React batch; the visible handler still
+    // belongs to the previous render when the researcher immediately navigates.
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    screen.getByRole("button", { name: "Brush" }).click();
+  });
+  await waitFor(() => expect(openBrush).toHaveBeenCalledOnce());
+  expect(saveAnnotations).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+});
+
+it("saves edits made during the first request before leaving the mask workspace", async () => {
+  let finish!: (value: ReturnType<typeof session>) => void;
+  vi.mocked(saveAnnotations)
+    .mockReturnValueOnce(
+      new Promise((r) => {
+        finish = r;
+      }),
+    )
+    .mockResolvedValueOnce({
+      ...session(),
+      image: {
+        ...session().image,
+        annotation_revision: 2,
+        annotation_status: "reviewed",
+      },
+    });
+  const { queryClient } = await mount();
+  const galleryPage = ["images", "project-1", 1, {}, "filename"];
+  queryClient.setQueryData(galleryPage, { items: [session().image] });
+  fireEvent.click(screen.getByTestId("activate-polygon-fill-tool"));
+  seed();
+  await screen.findByText("1 masks");
+  fireEvent.click(screen.getByRole("button", { name: "Save now" }));
+  await waitFor(() => expect(saveAnnotations).toHaveBeenCalledTimes(1));
+  fireEvent.change(
+    screen.getByRole("combobox", { name: "Annotation status" }),
+    { target: { value: "reviewed" } },
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Brush" }));
+  expect(openBrush).not.toHaveBeenCalled();
+  await act(async () =>
+    finish({
+      ...session(),
+      image: { ...session().image, annotation_revision: 1 },
+    }),
+  );
+  await waitFor(() => expect(openBrush).toHaveBeenCalledOnce());
+  expect(saveAnnotations).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(saveAnnotations).mock.calls[1][1]).toMatchObject({
+    base_revision: 1,
+    annotation_status: "reviewed",
+    mask_annotations: [{ geometry_kind: "polygon", points }],
+  });
+  expect(queryClient.getQueryState(galleryPage)?.isInvalidated).toBe(true);
+});
+
 it("retains unsaved fill when Brush navigation cannot save", async () => {
   vi.mocked(saveAnnotations).mockRejectedValue(new Error("Save unavailable"));
-  vi.spyOn(window, "confirm").mockReturnValue(false);
+  const nativeConfirm = vi
+    .spyOn(window, "confirm")
+    .mockImplementation(() => Promise.resolve(false) as unknown as boolean);
   await mount();
   fireEvent.click(screen.getByTestId("activate-polygon-fill-tool"));
   seed();
   await screen.findByText("1 masks");
-  fireEvent.click(screen.getByRole("button", { name: "Brush" }));
+  const brush = screen.getByRole("button", { name: "Brush" });
+  brush.focus();
+  fireEvent.click(brush);
   await screen.findByText("Save unavailable");
+  const dialog = await screen.findByRole("alertdialog", {
+    name: "Discard mask edits?",
+  });
+  fireEvent.keyDown(within(dialog).getByRole("button", { name: "Cancel" }), {
+    key: "Escape",
+  });
   expect(openBrush).not.toHaveBeenCalled();
   expect(screen.getByText("1 masks")).toBeInTheDocument();
+  expect(brush).toHaveFocus();
+  expect(nativeConfirm).not.toHaveBeenCalled();
 });
 
 it.each(
@@ -459,7 +586,10 @@ it("refreshes same-image mask state when a newer annotation session replaces cac
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  queryClient.setQueryData(["annotation-session", "image-1"], staleSession);
+  queryClient.setQueryData(
+    ["annotation-session", "project-1", "image-1"],
+    staleSession,
+  );
 
   render(
     <QueryClientProvider client={queryClient}>

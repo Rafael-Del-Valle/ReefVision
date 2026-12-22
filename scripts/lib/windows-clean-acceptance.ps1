@@ -36,7 +36,7 @@ function Invoke-ReefVisionIsolatedEnvironment {
         }
     }
     foreach ($Name in $Isolated.Keys) { [void]$Names.Add([string]$Name) }
-    foreach ($Name in @('PYTHONPATH', 'PYTHONHOME', 'TRANSFORMERS_CACHE')) {
+    foreach ($Name in @('PYTHONPATH', 'PYTHONHOME', 'TRANSFORMERS_CACHE', 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', 'WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER')) {
         [void]$Names.Add($Name)
     }
 
@@ -144,6 +144,140 @@ function Assert-ReefVisionSafeAcceptanceRoot {
     return $resolved
 }
 
+function Resolve-ReefVisionLineageFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$RelativePath,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    if ([System.IO.Path]::IsPathRooted($RelativePath)) {
+        throw "$Label escapes fixture root."
+    }
+    $candidate = Resolve-ReefVisionAcceptancePath (Join-Path $Root $RelativePath)
+    if (-not (Test-ReefVisionPathWithin -Path $candidate -Parent $Root)) {
+        throw "$Label escapes fixture root."
+    }
+    Assert-ReefVisionNoReparseAncestors -Path $candidate
+    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        throw "$Label is missing or is not a file."
+    }
+    return $candidate
+}
+
+function Assert-ReefVisionLineageHash {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    if ($ExpectedSha256 -notmatch '^[0-9a-f]{64}$') {
+        throw "$Label SHA-256 is not a lowercase hexadecimal digest."
+    }
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -cne $ExpectedSha256) { throw "$Label SHA-256 mismatch." }
+}
+
+function Read-ReefVisionLineageFixture {
+    param(
+        [Parameter(Mandatory = $true)][string]$ManifestPath,
+        [Parameter(Mandatory = $true)][string]$ProfileName,
+        [Parameter(Mandatory = $true)][string]$VerificationPath
+    )
+    $manifestFile = (Resolve-Path -LiteralPath $ManifestPath).Path
+    $verificationFile = (Resolve-Path -LiteralPath $VerificationPath).Path
+    $root = Resolve-ReefVisionAcceptancePath (Split-Path -Parent $manifestFile)
+    Assert-ReefVisionNoReparseAncestors -Path $root
+    $manifest = Get-Content -LiteralPath $manifestFile -Raw | ConvertFrom-Json
+    if ($manifest.schema_version -cne 'reefvision-windows-lineage-fixtures-1' -or
+        $manifest.fixture_kind -cne 'synthetic_engineering') {
+        throw 'Unsupported Windows lineage fixture manifest.'
+    }
+    $matches = @($manifest.profiles | Where-Object { $_.name -ceq $ProfileName })
+    if ($matches.Count -ne 1) { throw 'Requested lineage profile is missing or duplicated.' }
+    $profile = $matches[0]
+    $verification = Get-Content -LiteralPath $verificationFile -Raw | ConvertFrom-Json
+    if ($verification.status -cne 'verified' -or $verification.profile -cne $ProfileName -or
+        $verification.revision -cne $profile.revision -or
+        $verification.project_id -cne $profile.project_id) {
+        throw 'Independent lineage verification report does not match the selected profile.'
+    }
+    $manifestRecordIds = @($profile.records | ForEach-Object { [string]$_.id })
+    $verifiedRecordIds = @($verification.record_ids | ForEach-Object { [string]$_ })
+    if ($manifestRecordIds.Count -ne $verifiedRecordIds.Count -or
+        (Compare-Object $manifestRecordIds $verifiedRecordIds)) {
+        throw 'Independent lineage verification record IDs do not match the manifest.'
+    }
+    $database = Resolve-ReefVisionLineageFile -Root $root -RelativePath ([string]$profile.database) -Label 'database path'
+    $backup = Resolve-ReefVisionLineageFile -Root $root -RelativePath ([string]$profile.backup) -Label 'backup path'
+    Assert-ReefVisionLineageHash -Path $database -ExpectedSha256 ([string]$profile.database_sha256) -Label 'database'
+    Assert-ReefVisionLineageHash -Path $backup -ExpectedSha256 ([string]$profile.backup_sha256) -Label 'backup'
+    $profileRoot = Resolve-ReefVisionAcceptancePath (Split-Path -Parent $database)
+    $sourceFiles = @()
+    foreach ($source in @($profile.source_files)) {
+        $sourcePath = Resolve-ReefVisionLineageFile -Root $root -RelativePath ([string]$source.path) -Label 'source file path'
+        Assert-ReefVisionLineageHash -Path $sourcePath -ExpectedSha256 ([string]$source.sha256) -Label 'source file'
+        $managedPath = [System.IO.Path]::GetRelativePath($profileRoot, $sourcePath)
+        if ([System.IO.Path]::IsPathRooted($managedPath) -or $managedPath.StartsWith('..')) {
+            throw 'Source file is outside the selected profile root.'
+        }
+        $sourceFiles += [pscustomobject]@{
+            source_path = $sourcePath
+            managed_path = $managedPath
+            sha256 = [string]$source.sha256
+        }
+    }
+    return [pscustomobject]@{
+        name = [string]$profile.name
+        revision = [string]$profile.revision
+        project_id = [string]$profile.project_id
+        database = $database
+        database_sha256 = [string]$profile.database_sha256
+        backup = $backup
+        backup_sha256 = [string]$profile.backup_sha256
+        records = @($profile.records)
+        record_ids = $manifestRecordIds
+        source_files = $sourceFiles
+        verification_path = $verificationFile
+        verification_sha256 = (Get-FileHash -LiteralPath $verificationFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+}
+
+function Copy-ReefVisionLineageProfile {
+    param(
+        [Parameter(Mandatory = $true)]$Fixture,
+        [Parameter(Mandatory = $true)][string]$DataRoot,
+        [switch]$UseBackup
+    )
+    $resolvedRoot = Resolve-ReefVisionAcceptancePath $DataRoot
+    $marker = Join-Path $resolvedRoot '.reefvision-clean-install-acceptance'
+    if (-not (Test-Path -LiteralPath $resolvedRoot -PathType Container) -or
+        -not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+        throw 'Lineage staging requires a marker-gated isolated data root.'
+    }
+    Assert-ReefVisionNoReparseAncestors -Path $resolvedRoot
+    $databaseTarget = Join-Path $resolvedRoot 'reefvision.db'
+    if (Test-Path -LiteralPath $databaseTarget) {
+        throw 'Refusing to overwrite an existing lineage database.'
+    }
+    $databaseSource = if ($UseBackup) { [string]$Fixture.backup } else { [string]$Fixture.database }
+    Copy-Item -LiteralPath $databaseSource -Destination $databaseTarget
+    $copiedSources = @()
+    foreach ($source in @($Fixture.source_files)) {
+        $target = Resolve-ReefVisionAcceptancePath (Join-Path $resolvedRoot ([string]$source.managed_path))
+        if (-not (Test-ReefVisionPathWithin -Path $target -Parent $resolvedRoot)) {
+            throw 'Managed lineage source path escapes the isolated data root.'
+        }
+        $parent = Split-Path -Parent $target
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        Copy-Item -LiteralPath ([string]$source.source_path) -Destination $target
+        Assert-ReefVisionLineageHash -Path $target -ExpectedSha256 ([string]$source.sha256) -Label 'staged source file'
+        $copiedSources += $target
+    }
+    $expectedDatabaseHash = if ($UseBackup) { [string]$Fixture.backup_sha256 } else { [string]$Fixture.database_sha256 }
+    Assert-ReefVisionLineageHash -Path $databaseTarget -ExpectedSha256 $expectedDatabaseHash -Label 'staged database'
+    return [pscustomobject]@{database=$databaseTarget;source_files=$copiedSources;used_backup=[bool]$UseBackup}
+}
+
 function New-ReefVisionMsiArguments {
     param(
         [ValidateSet('Install', 'Uninstall')][string]$Action,
@@ -169,6 +303,107 @@ function Write-ReefVisionEvidenceReport {
     $parent = Split-Path -Parent $Path
     New-Item -ItemType Directory -Path $parent -Force | Out-Null
     $Report | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Path -Encoding UTF8
+}
+
+function Wait-ReefVisionAcceptanceJob {
+    param(
+        [Parameter(Mandatory)][string]$Api,
+        [Parameter(Mandatory)][guid]$JobId,
+        [Parameter(Mandatory)][string]$Operation
+    )
+    $deadline = [datetime]::UtcNow.AddMinutes(3)
+    do {
+        $job = Invoke-RestMethod -Uri "$Api/jobs/$JobId" -NoProxy -TimeoutSec 10
+        if ($job.status -eq 'succeeded') { return $job }
+        if ($job.status -notin @('queued', 'running')) {
+            throw "$Operation job $JobId ended as $($job.status): $($job.error_message)"
+        }
+        Start-Sleep -Milliseconds 250
+    } while ([datetime]::UtcNow -lt $deadline)
+    throw "$Operation job $JobId did not complete before the acceptance deadline."
+}
+
+function New-ReefVisionAcceptanceBackup {
+    param([Parameter(Mandatory)][string]$Api)
+
+    # Imports and their background work can finish at different times on the
+    # installed predecessor. Its idle-queue conflict guarantees no job was created.
+    $deadline = [DateTime]::UtcNow.AddMinutes(3)
+    do {
+        $response = Invoke-RestMethod -Uri "$Api/backups" -Method Post -ContentType 'application/json' `
+            -Body '{"notes":"Disposable pre-upgrade rollback witness"}' -NoProxy -TimeoutSec 10 `
+            -SkipHttpErrorCheck -StatusCodeVariable statusCode
+        if ($statusCode -eq 201) { return $response }
+        $detail = if ($response -and $response.PSObject.Properties['detail']) { [string]$response.detail } else { [string]$response }
+        if ($statusCode -ne 409 -or $detail -cne 'Backups require an idle background queue; wait for current jobs to finish first') {
+            throw "Pre-upgrade backup request returned HTTP $statusCode. $detail"
+        }
+        Start-Sleep -Milliseconds 300
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'The installed predecessor still has background work after three minutes. No pre-upgrade backup was created.'
+}
+
+function New-ReefVisionAcceptancePreUpgradeRecovery {
+    param(
+        [Parameter(Mandatory)][string]$Api,
+        [Parameter(Mandatory)][string]$DataRoot,
+        [Parameter(Mandatory)][string]$InitialRevision
+    )
+    if ($Api -notmatch '^http://127\.0\.0\.1:[1-9][0-9]{0,4}/api/v1$' -or
+        -not (Test-Path -LiteralPath (Join-Path $DataRoot '.reefvision-clean-install-acceptance') -PathType Leaf)) {
+        throw 'An acceptance recovery requires a marked disposable profile and its loopback API.'
+    }
+    Assert-ReefVisionNoReparseAncestors -Path $DataRoot
+    $version = Invoke-RestMethod -Uri "$Api/system/version" -NoProxy -TimeoutSec 5
+    if ((Resolve-ReefVisionAcceptancePath $version.data_dir) -ine (Resolve-ReefVisionAcceptancePath $DataRoot) -or
+        $version.current_schema_revision -ne $InitialRevision -or $version.safe_mode) {
+        throw 'The predecessor API does not own the expected disposable pre-upgrade profile.'
+    }
+    $created = New-ReefVisionAcceptanceBackup -Api $Api
+    $backupJob = Wait-ReefVisionAcceptanceJob -Api $Api -JobId $created.job.id -Operation 'Pre-upgrade backup'
+    $verify = Invoke-RestMethod -Uri "$Api/backups/$($created.backup.id)/verify" -Method Post -NoProxy -TimeoutSec 60
+    if ($verify.status -ne 'valid' -or -not $verify.completion_marker_present -or
+        $verify.current_schema_revision -ne $InitialRevision -or $verify.file_count -lt 2) {
+        throw 'The predecessor did not verify a complete pre-upgrade backup.'
+    }
+    $manifestPath = Resolve-ReefVisionLineageFile -Root $DataRoot -RelativePath $created.backup.manifest_path -Label 'Pre-upgrade backup manifest'
+    Assert-ReefVisionLineageHash -Path $manifestPath -ExpectedSha256 $backupJob.result_json.manifest_sha256 -Label 'Pre-upgrade backup manifest'
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    if (@($manifest.file_inventory).Count -ne $verify.file_count -or $manifest.backup_id -cne $created.backup.id) {
+        throw 'The pre-upgrade backup manifest does not identify the verified archive.'
+    }
+    $restore = Invoke-RestMethod -Uri "$Api/backups/$($created.backup.id)/restore" -Method Post -ContentType 'application/json' `
+        -Body '{"destination_name":"pre-upgrade-copy","overwrite_existing":false}' -NoProxy -TimeoutSec 60
+    if ($restore.verification_status -ne 'valid' -or $restore.destination_path -cne 'recoveries/pre-upgrade-copy') {
+        throw 'The predecessor did not schedule an independent verified restore.'
+    }
+    $restoreJob = Wait-ReefVisionAcceptanceJob -Api $Api -JobId $restore.job.id -Operation 'Pre-upgrade restore'
+    if ($restoreJob.result_json.restored_file_count -ne $verify.file_count -or
+        $restoreJob.result_json.destination_path -cne $restore.destination_path) {
+        throw 'The rollback copy did not publish the full verified backup.'
+    }
+    $copy = Join-Path $DataRoot $restore.destination_path
+    Assert-ReefVisionNoReparseAncestors -Path $copy
+    foreach ($entry in $manifest.file_inventory) {
+        $relative = if ($entry.path -ceq "database/$($manifest.database_filename)") {
+            $manifest.database_filename
+        } elseif ($entry.path.StartsWith('data/')) {
+            $entry.path.Substring(5)
+        } else {
+            throw 'A pre-upgrade manifest member could not be mapped to its restored location.'
+        }
+        $file = Resolve-ReefVisionLineageFile -Root $copy -RelativePath $relative -Label 'Restored pre-upgrade member'
+        if ((Get-Item -LiteralPath $file).Length -ne $entry.size_bytes) {
+            throw 'A pre-upgrade restored member has a different size.'
+        }
+        Assert-ReefVisionLineageHash -Path $file -ExpectedSha256 $entry.sha256 -Label 'Restored pre-upgrade member'
+    }
+    return [pscustomobject]@{
+        copy = $copy
+        verified_files = $verify.file_count
+        manifest_path = $manifestPath
+        manifest_sha256 = $backupJob.result_json.manifest_sha256
+    }
 }
 
 # Decode actual camera bytes rather than accepting a nonempty display response.

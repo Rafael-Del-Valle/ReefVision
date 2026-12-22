@@ -107,7 +107,10 @@ const candidate: api.PoseActiveLearningCandidate = {
   },
 };
 
-function renderPanel(onOpenCandidate = vi.fn()) {
+function renderPanel(
+  onOpenCandidate = vi.fn(),
+  selectedTrack?: { id: string; track_number: number },
+) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -119,6 +122,7 @@ function renderPanel(onOpenCandidate = vi.fn()) {
       <PoseActiveLearningPanel
         projectId="project-1"
         videoId="video-1"
+        selectedTrack={selectedTrack}
         onOpenCandidate={onOpenCandidate}
       />
     </QueryClientProvider>,
@@ -143,6 +147,41 @@ describe("PoseActiveLearningPanel", () => {
     });
   });
 
+  it("opens a workflow-linked round after an earlier review cached the empty recording list", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+    client.setQueryData(
+      ["pose-active-learning-rounds", "project-1", "video-1"],
+      [],
+    );
+
+    render(
+      <QueryClientProvider client={client}>
+        <PoseActiveLearningPanel
+          projectId="project-1"
+          videoId="video-1"
+          initialRoundId={round.id}
+          onOpenCandidate={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("combobox", {
+        name: "Pose Active Learning round",
+      }),
+    ).toHaveValue(round.id);
+    expect(
+      await screen.findByTestId("pose-al-candidate-candidate-1"),
+    ).toBeVisible();
+    expect(api.getPoseActiveLearningRounds).toHaveBeenCalledWith(
+      "project-1",
+      "video-1",
+      expect.any(AbortSignal),
+    );
+  });
+
   it("shows explainable pose uncertainty and opens the Pose Annotation Editor handoff", async () => {
     const onOpenCandidate = renderPanel();
 
@@ -150,6 +189,13 @@ describe("PoseActiveLearningPanel", () => {
       "pose-al-candidate-candidate-1",
     );
 
+    const guide = await screen.findByRole("navigation", {
+      name: "Guided study stages",
+    });
+    expect(guide.querySelector('[aria-current="step"]')).toHaveTextContent(
+      "Review annotations",
+    );
+    expect(guide).toHaveTextContent("0 verified · 0 skipped · 1 remaining");
     expect(candidateCard).toHaveTextContent(/Frame\s+42/);
     expect(candidateCard).toHaveTextContent(/uncertainty\s+82\.0%/);
 
@@ -228,6 +274,48 @@ describe("PoseActiveLearningPanel", () => {
         expect.objectContaining({
           selection_mode: "uncertainty_diverse",
           diversity_weight: 0.35,
+        }),
+      ),
+    );
+  });
+
+  it("captures both source identifiers for the selected track and displays reviewed evidence", async () => {
+    const provenance = {
+      source_grouping: {
+        recording_id: "Site-X Clip-01",
+        animal_id: "Animal-4",
+      },
+      source_grouping_study: {
+        organism_key: "organism-4",
+        link_source_sha256: "a".repeat(64),
+      },
+    };
+    vi.mocked(api.getPoseActiveLearningRounds).mockResolvedValue([
+      { ...round, selection_manifest_json: provenance },
+    ]);
+    renderPanel(vi.fn(), { id: "track-1", track_number: 4 });
+
+    expect(
+      await screen.findByText(/Reviewed organism organism-4/),
+    ).toBeVisible();
+    const create = screen.getByRole("button", {
+      name: "Create pose acquisition round",
+    });
+    fireEvent.change(screen.getByLabelText("Recording ID"), {
+      target: { value: "Site-X Clip-01" },
+    });
+    expect(create).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Animal ID across recordings"), {
+      target: { value: "Animal-4" },
+    });
+    fireEvent.click(create);
+
+    await waitFor(() =>
+      expect(api.createPoseActiveLearningRound).toHaveBeenCalledWith(
+        "project-1",
+        expect.objectContaining({
+          track_ids: ["track-1"],
+          grouping: provenance.source_grouping,
         }),
       ),
     );

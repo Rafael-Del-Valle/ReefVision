@@ -22,6 +22,40 @@ def load_script(filename: str) -> ModuleType:
     return module
 
 
+@pytest.mark.parametrize("bad", ["missing", "mismatch", "wrong_location"])
+def test_bundled_onnx_needs_its_own_wheel_runtime(tmp_path: Path, bad: str) -> None:
+    import hashlib
+
+    check = load_script("check-frozen-runtime.py")
+    lib = "msvcp140-test.dll"
+    source = tmp_path / "wheel" / "onnx.libs" / lib
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"wheel library")
+    bundle = tmp_path / "bundle"
+    target = bundle / "_internal" / "onnx.libs" / lib
+    target.parent.mkdir(parents=True)
+    if bad == "wrong_location":
+        other = target.parent.with_name("pandas.libs") / lib
+        other.parent.mkdir()
+        other.write_bytes(source.read_bytes())
+    elif bad == "mismatch":
+        target.write_bytes(b"wrong")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    with pytest.raises(RuntimeError, match="ONNX"):
+        check.onnx_library(bundle, source, digest, stage=False)
+    if bad == "mismatch":
+        with pytest.raises(RuntimeError, match="ONNX"):
+            check.onnx_library(bundle, source, digest, stage=True)
+        assert target.read_bytes() == b"wrong"
+        return
+    check.onnx_library(bundle, source, digest, stage=True)
+    check.onnx_library(bundle, source, digest, stage=False)
+    assert target.read_bytes() == source.read_bytes()
+    source.write_bytes(b"wrong wheel")
+    with pytest.raises(RuntimeError, match="ONNX"):
+        check.onnx_library(bundle, source, digest, stage=True)
+
+
 @pytest.fixture
 def catalog(tmp_path: Path) -> Path:
     path = tmp_path / "catalog.json"
@@ -167,7 +201,7 @@ def test_release_version_checker_rejects_disagreement(tmp_path: Path) -> None:
     checker = load_script("check-release-version.py")
     root = Path(__file__).resolve().parents[4]
     versions = checker.check_versions(root)
-    assert set(versions.values()) == {checker.EXPECTED_VERSION}
+    assert set(versions.values()) == {"2.0.6"}
     for relative in (
         "package.json",
         "pyproject.toml",
@@ -175,8 +209,11 @@ def test_release_version_checker_rejects_disagreement(tmp_path: Path) -> None:
         "apps/web/package-lock.json",
         "apps/web/src-tauri/Cargo.toml",
         "apps/web/src-tauri/Cargo.lock",
+        "apps/windows-automation/Cargo.toml",
+        "apps/windows-automation/Cargo.lock",
         "apps/web/src-tauri/tauri.conf.json",
         "apps/api/reefvision/__init__.py",
+        "apps/api/reefvision_sdk/__init__.py",
         "scripts/lib/reefvision-commands.ps1",
         "apps/web/src/App.tsx",
     ):
@@ -189,3 +226,44 @@ def test_release_version_checker_rejects_disagreement(tmp_path: Path) -> None:
     package.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(RuntimeError, match=r"package\.json.*1\.0\.99"):
         checker.check_versions(tmp_path)
+
+
+def test_protobuf_header_exception_requires_its_exact_wheel_path_and_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    policy = load_script("release_model_policy.py")
+    name = "torch/include/google/protobuf/any.pb.h"
+    assert name in policy.NON_MODEL_RUNTIME_ASSETS
+    runtime = tmp_path / "runtime"
+    header = runtime / "_internal" / name
+    header.parent.mkdir(parents=True)
+    header.write_bytes(b"altered")
+    with pytest.raises(RuntimeError, match="Prohibited runtime model weight"):
+        policy.audit_runtime_root(runtime)
+    body = b"// synthetic generated C++ header"
+    monkeypatch.setitem(policy.NON_MODEL_RUNTIME_ASSETS, name, hashlib.sha256(body).hexdigest())
+    header.write_bytes(body)
+    policy.audit_runtime_root(runtime)
+    for bad in (runtime / "any.pb.h", header.with_suffix("")):
+        bad.write_bytes(body)
+        with pytest.raises(RuntimeError, match="Prohibited runtime model weight"):
+            policy.audit_runtime_root(runtime)
+        bad.unlink()
+
+
+def test_frozen_archive_excludes_build_and_test_packages() -> None:
+    trim = load_script("check-frozen-runtime.py")
+    trim.check_embedded_modules({"torch", "torch.testing", "pandas", "pandas.testing"})
+    for name in (
+        "pytest",
+        "_pytest.tmpdir",
+        "pandas.tests.api",
+        "reefvision.tests",
+        "pip",
+        "onnx.backend.test",
+        "onnx.test",
+    ):
+        with pytest.raises(RuntimeError, match="Development module"):
+            trim.check_embedded_modules({"torch", "requests", name})

@@ -34,6 +34,43 @@ ACQUISITION_STATUSES = {"base_bundled_checkpoint", "optional_network_download"}
 # Verified with SentencePieceNormalizer(rule_name=...) on full-width ABC input.
 # Exact paths AND hashes are required; there is no generic .bin/.pth exemption.
 NON_MODEL_RUNTIME_ASSETS = {
+    # Generated C++ headers in the pinned torch 2.14.1+cu126 Windows wheel.
+    "torch/include/google/protobuf/any.pb.h": (
+        "24ff41271ef3ffa6f6820d3ae5dd700738ff6b9aa91377b1820bdc074d0e8892"
+    ),
+    "torch/include/google/protobuf/api.pb.h": (
+        "98832228c0f6f5ac2d510854b07be71e1661bcbc0e9f4dce20e8c47316916056"
+    ),
+    "torch/include/google/protobuf/compiler/plugin.pb.h": (
+        "7707cba85827b52416cf80511c656918f545c4329f2add398a44ddf6cae8fb34"
+    ),
+    "torch/include/google/protobuf/descriptor.pb.h": (
+        "2a5d75f5c5e8ae81154fa7a583fd547e163c660f3771b837b7addb3a05a2d1d8"
+    ),
+    "torch/include/google/protobuf/duration.pb.h": (
+        "33474d5f6b7d5970fd982c6f59c216ce339a5baa05a89fbf643835016dbf6ca4"
+    ),
+    "torch/include/google/protobuf/empty.pb.h": (
+        "34ce788119d43c58e50883b59146cc226a9b360c1b83c2680571d830e7eaf4ae"
+    ),
+    "torch/include/google/protobuf/field_mask.pb.h": (
+        "0b61922433b020c7e5373c74fdd530e0d8582cc471e52f1094642cc68b4e4285"
+    ),
+    "torch/include/google/protobuf/source_context.pb.h": (
+        "be1a132fffdc8ee52e582675ae53c2983e8b615f891a44af97302b1e8445a24d"
+    ),
+    "torch/include/google/protobuf/struct.pb.h": (
+        "db58b1e1b5d9371e8c0f878d092a6e5f261ebc632d674940d57a4395e1b0230f"
+    ),
+    "torch/include/google/protobuf/timestamp.pb.h": (
+        "6b0352ad19edfdd930b32f8976766c301263ad4e263b905c60d2c07f42ef909b"
+    ),
+    "torch/include/google/protobuf/type.pb.h": (
+        "d08529c2954fdb68b5e7adad57b6ce5322154c239d02a83d91ee885099f5b676"
+    ),
+    "torch/include/google/protobuf/wrappers.pb.h": (
+        "68dc3e530f89c2661f3fca7f9d052fba5eca864b844d39429ccff07e54c4b3e3"
+    ),
     "sentencepiece/package_data/nfkc_cf.bin": (
         "60833ec11201446659c3549c183b18f024c4007628cc6b3a4e91ae007697b826"
     ),

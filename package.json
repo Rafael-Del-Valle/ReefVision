@@ -1,7 +1,7 @@
 {
   "name": "reefvision-workspace",
   "private": true,
-  "version": "1.0.3",
+  "version": "2.0.6",
   "scripts": {
     "dev:web": "npm --prefix apps/web run dev",
     "dev:desktop": "npm --prefix apps/web run desktop:dev",
@@ -12,7 +12,14 @@
     "test:e2e": "npm --prefix apps/web run test:e2e"
   },
   "engines": {
-    "node": ">=22",
+    "node": ">=22 <25",
     "npm": ">=10"
-  }
+  },
+  "author": "Rafael Del Valle",
+  "maintainers": [
+    {
+      "name": "Rafael Del Valle"
+    }
+  ],
+  "license": "AGPL-3.0-only"
 }

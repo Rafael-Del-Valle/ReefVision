@@ -57,6 +57,7 @@ class ImageListItemResponse(BaseModel):
     thumbnail_path: str | None
     width_px: int
     height_px: int
+    mpo_auxiliary_frame_count: int | None = None
     group_key: str | None
     annotation_status: str
     annotation_revision: int

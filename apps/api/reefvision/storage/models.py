@@ -10,7 +10,7 @@ from typing import BinaryIO
 from reefvision.config import Settings
 from reefvision.domain.errors import ValidationError
 from reefvision.storage.images import stream_to_staging
-from reefvision.storage.projects import resolve_managed_project_path
+from reefvision.storage.projects import filesystem_io_path, resolve_managed_project_path
 
 SUPPORTED_MODEL_EXTENSIONS = {".pt", ".pth", ".zip"}
 
@@ -39,7 +39,7 @@ def ensure_supported_model_extension(filename: str) -> None:
     if Path(filename).suffix.lower() not in SUPPORTED_MODEL_EXTENSIONS:
         raise ValidationError(
             "Supported model types are trusted local .pt/.pth checkpoints or "
-            "ReefVision semantic/SLEAP-NN .zip bundles"
+            "ReefVision semantic .zip bundles"
         )
 
 
@@ -48,11 +48,7 @@ def stage_model_upload(
     destination: Path,
     max_upload_bytes: int,
 ) -> tuple[str, int]:
-    sha256, size = stream_to_staging(source, destination)
-    if size > max_upload_bytes:
-        destination.unlink(missing_ok=True)
-        raise ValidationError("Model file exceeds the configured upload limit")
-    return sha256, size
+    return stream_to_staging(source, destination, max_bytes=max_upload_bytes)
 
 
 def commit_staged_model(staged_path: Path, destination: Path) -> None:
@@ -65,7 +61,7 @@ def commit_staged_model(staged_path: Path, destination: Path) -> None:
 def hash_model_file(path: Path) -> tuple[str, int]:
     digest = hashlib.sha256()
     total = 0
-    with path.open("rb") as source:
+    with filesystem_io_path(path).open("rb") as source:
         while chunk := source.read(1024 * 1024):
             digest.update(chunk)
             total += len(chunk)

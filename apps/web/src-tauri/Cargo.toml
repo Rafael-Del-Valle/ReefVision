@@ -1,8 +1,8 @@
 [package]
-name = "reefvision-desktop"
-version = "1.0.3"
-description = "ReefVision desktop shell"
 authors = ["Rafael Del Valle"]
+name = "reefvision-desktop"
+version = "2.0.6"
+description = "ReefVision desktop shell"
 license = "AGPL-3.0-only"
 edition = "2021"
 
@@ -10,7 +10,10 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+getrandom = "0.3.4"
+webview2-com = "0.38.2"
+windows = { version = "0.61.3", features = ["Win32_Foundation"] }
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

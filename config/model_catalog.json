@@ -25,8 +25,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -101,8 +101,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -177,8 +177,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -253,8 +253,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -329,8 +329,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -405,8 +405,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -481,8 +481,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -557,8 +557,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -633,8 +633,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -709,8 +709,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -2091,7 +2091,7 @@
       "required_provider_pack": null,
       "required_package_versions": [
         "transformers==4.57.2",
-        "torch==2.5.1+cu121",
+        "torch==2.14.1+cu126",
         "safetensors==0.6.2"
       ],
       "supported_runtime": [
@@ -2163,8 +2163,8 @@
       "package_license": "Pinned Video Depth Anything Small source and checkpoint use Apache-2.0; bundled dependencies retain their upstream licenses.",
       "required_provider_pack": "scientific_3d",
       "required_package_versions": [
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "opencv-contrib-python==4.12.0.88"
       ],
       "supported_runtime": [
@@ -2237,8 +2237,8 @@
       "package_license": "See the packaged provider metadata and upstream model license.",
       "required_provider_pack": null,
       "required_package_versions": [
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "segment-anything==1.0"
       ],
       "supported_runtime": [
@@ -2385,7 +2385,7 @@
       "package_license": "See the packaged provider metadata and upstream model license.",
       "required_provider_pack": null,
       "required_package_versions": [
-        "torch==2.5.1+cu121"
+        "torch==2.14.1+cu126"
       ],
       "supported_runtime": [
         "pytorch"
@@ -2521,7 +2521,7 @@
       "package_license": "Would be defined with the formal ReefVision U-Net provider.",
       "required_provider_pack": null,
       "required_package_versions": [
-        "torch==2.5.1+cu121"
+        "torch==2.14.1+cu126"
       ],
       "supported_runtime": [
         "pytorch"
@@ -2590,7 +2590,7 @@
       "package_license": "Would be defined with the formal ReefVision U-Net provider.",
       "required_provider_pack": null,
       "required_package_versions": [
-        "torch==2.5.1+cu121"
+        "torch==2.14.1+cu126"
       ],
       "supported_runtime": [
         "pytorch"
@@ -2659,7 +2659,7 @@
       "package_license": "Would be defined with the formal ReefVision U-Net provider.",
       "required_provider_pack": null,
       "required_package_versions": [
-        "torch==2.5.1+cu121"
+        "torch==2.14.1+cu126"
       ],
       "supported_runtime": [
         "pytorch"
@@ -2728,7 +2728,7 @@
       "package_license": "Would be defined with the formal ReefVision U-Net provider.",
       "required_provider_pack": null,
       "required_package_versions": [
-        "torch==2.5.1+cu121"
+        "torch==2.14.1+cu126"
       ],
       "supported_runtime": [
         "pytorch"
@@ -2797,7 +2797,7 @@
       "package_license": "Would be defined with the formal ReefVision U-Net provider.",
       "required_provider_pack": null,
       "required_package_versions": [
-        "torch==2.5.1+cu121"
+        "torch==2.14.1+cu126"
       ],
       "supported_runtime": [
         "pytorch"
@@ -3226,8 +3226,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -3302,8 +3302,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -3378,8 +3378,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -3454,8 +3454,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [
@@ -3530,8 +3530,8 @@
       "required_provider_pack": "ultralytics-base",
       "required_package_versions": [
         "python==3.12.x",
-        "torch==2.5.1+cu121",
-        "torchvision==0.20.1+cu121",
+        "torch==2.14.1+cu126",
+        "torchvision==0.29.1+cu126",
         "ultralytics==8.3.228"
       ],
       "supported_runtime": [

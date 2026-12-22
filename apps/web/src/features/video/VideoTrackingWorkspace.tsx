@@ -1,11 +1,22 @@
+import { FirstPoseStudyPanel } from "./FirstPoseStudyPanel";
+import type { StudyAction } from "../study-guide/studySteps";
+import { EnvironmentalSubjectInspector } from "../environmental-context/EnvironmentalSubjectInspector";
+import { imageDisplayUrl } from "../../api/client";
+import { VideoCollection } from "./VideoCollection";
+import "./videoCollection.css";
+import { GalleryPoseStill } from "./GalleryPoseStill";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { AnnotatedVideoExportPanel } from "./AnnotatedVideoExportPanel";
 import { BehaviorDynamicsPanel } from "./BehaviorDynamicsPanel";
+import { BiologicalMovementPanel } from "./BiologicalMovementPanel";
+import { ReefPoseValidationPanel } from "./ReefPoseValidationPanel";
+import { TemporalReefPosePanel } from "./TemporalReefPosePanel";
 import { GeoreferencedMapPanel } from "./GeoreferencedMapPanel";
 import { GeoreferencingSetupPanel } from "./GeoreferencingSetupPanel";
 import { GeographicExportPanel } from "./GeographicExportPanel";
 import { GeographicMovementAnalyticsPanel } from "./GeographicMovementAnalyticsPanel";
 import { PoseActiveLearningPanel } from "./PoseActiveLearningPanel";
+import { PoseIdentityReviewPanel } from "./PoseIdentityReviewPanel";
 import {
   reviewPoseActiveLearningCandidate,
   type PoseActiveLearningCandidate,
@@ -19,15 +30,32 @@ import {
 } from "./poseInteroperabilityApi";
 import { useGeographicMovementAnalytics } from "./useGeographicMovementAnalytics";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
-import { cancelJob, retryJob, type Project } from "../../api/client";
+import {
+  cancelJob,
+  getClassVisibilityBundle,
+  retryJob,
+  type Project,
+} from "../../api/client";
+import { resolveClassVisibilityState } from "../annotation-editor/classVisibility";
+import { useActionConfirmation } from "../../components/ui/ActionConfirmation";
 import { PoseAnnotationEditor } from "../pose/PoseAnnotationEditor";
+import { AnatomySkeletonDesigner } from "../pose/AnatomySkeletonDesigner";
+import type { AnatomySchemaRevision } from "../pose/anatomyApi";
 import type { PoseSaveRequest } from "../pose/types";
 import {
   correctedVideoKeyframeFromPoseSave,
   editorSchemaForVideoTrack,
   poseInstanceFromVideoKeyframe,
+  videoSchemaFromAnatomy,
 } from "./poseKeyframeAdapter";
 import {
   benchmarkVideoTracking,
@@ -54,9 +82,11 @@ import {
   videoFrameUrl,
   type PoseLandmarkGroup,
   type VideoTrackKeyframe,
+  type VideoTrackRecord,
 } from "./videoApi";
 import { trackingBenchmarkCsv, trackingBenchmarkJson } from "./trackingReport";
 import type {
+  PoseEvidenceNavigation,
   VideoWorkspaceCommand,
   VideoWorkspaceContext,
   VideoWorkspaceTrackSource,
@@ -66,17 +96,25 @@ import {
   videoTimeMatchesPendingSeek,
   type PendingVideoMapSeek,
 } from "./videoMapSynchronization";
+import { sortedKeyframes, useVideoTrackDraft } from "./useVideoTrackDraft";
 
 interface VideoTrackingWorkspaceProps {
+  entryIntent?: "media" | "pose" | "tracking";
+  guidedStudy?: boolean;
+  studyStep?: StudyAction;
+  studyModelId?: string;
   project: Project;
   onWorkspaceContextChange?: (context: VideoWorkspaceContext | null) => void;
   workspaceCommand?: VideoWorkspaceCommand | null;
   onWorkspaceCommandHandled?: (commandId: number) => void;
 }
 
-function sortedKeyframes(items: VideoTrackKeyframe[]): VideoTrackKeyframe[] {
-  return [...items].sort((first, second) => first.frame - second.frame);
-}
+const POSE_EXPORT_FORMATS = [
+  ["nwb", "NWB"],
+  ["coco", "COCO pose"],
+  ["dlc_csv", "DeepLabCut CSV"],
+  ["ultralytics_pose", "Ultralytics pose ZIP"],
+] as const;
 
 function parseMaskPolygons(
   value: string,
@@ -170,20 +208,38 @@ function toggleSelection(
 
 export function VideoTrackingWorkspace({
   project,
+  entryIntent = "tracking",
+  guidedStudy = false,
+  studyStep,
+  studyModelId,
   onWorkspaceContextChange,
   workspaceCommand = null,
   onWorkspaceCommandHandled,
 }: VideoTrackingWorkspaceProps) {
+  const [temporalReview, setTemporalReview] = useState<{
+    videoId: string;
+    identityRunId: string;
+    animalIdentityId: string;
+    frameIndex: number;
+  } | null>(null);
+  const showTrackingTools = entryIntent !== "media";
   const queryClient = useQueryClient();
+  const { confirm, confirmationDialog } = useActionConfirmation();
   const desktopMode =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const trackingModelSelect = useRef<HTMLSelectElement>(null);
+  const [handoffMessage, setHandoffMessage] = useState("");
   const pendingMapSeekRef = useRef<PendingVideoMapSeek | null>(null);
   const mapSeekSequenceRef = useRef(0);
   const lastWorkspaceCommandIdRef = useRef(0);
   const previousSelectedVideoIdRef = useRef("");
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [telemetryFile, setTelemetryFile] = useState<File | null>(null);
+  const [telemetryUtcOffsetMinutes, setTelemetryUtcOffsetMinutes] =
+    useState("");
+  const [telemetryUtcOffsetEvidence, setTelemetryUtcOffsetEvidence] =
+    useState("");
   const [airdataFile, setAirdataFile] = useState<File | null>(null);
   const [airdataTimeOffsetSeconds, setAirdataTimeOffsetSeconds] = useState(0);
   const [airdataTimeOffsetEvidence, setAirdataTimeOffsetEvidence] =
@@ -192,6 +248,11 @@ export function VideoTrackingWorkspace({
   const [everyNFrames, setEveryNFrames] = useState(1);
   const [frameIndex, setFrameIndex] = useState(0);
   const [selectedTrackId, setSelectedTrackId] = useState("");
+  const [poseEvidence, setPoseEvidence] = useState<
+    (PoseEvidenceNavigation & { id: number }) | null
+  >(null);
+  const [selectedAnatomySchema, setSelectedAnatomySchema] =
+    useState<AnatomySchemaRevision | null>(null);
   const [
     activePoseActiveLearningCandidate,
     setActivePoseActiveLearningCandidate,
@@ -202,21 +263,27 @@ export function VideoTrackingWorkspace({
   const {
     state: geographicMovementAnalyticsState,
     reload: reloadGeographicMovementAnalytics,
-  } = useGeographicMovementAnalytics(selectedTrackId || null);
-  const [labelClassId, setLabelClassId] = useState(
-    project.label_classes[0]?.id ?? "",
+  } = useGeographicMovementAnalytics(
+    showTrackingTools ? selectedTrackId || null : null,
   );
-  const [interpolation, setInterpolation] = useState<"linear" | "hold">(
-    "linear",
-  );
-  const [trackStatus, setTrackStatus] = useState("verified");
-  const [keyframes, setKeyframes] = useState<VideoTrackKeyframe[]>([]);
+  const defaultClassId =
+    project.label_classes.find((labelClass) => labelClass.is_active)?.id ?? "";
+  const [poseImportClass, setPoseImportClass] = useState("");
+  const poseImportClassId = poseImportClass || defaultClassId;
+  const [visibility, setVisibility] = useState<{
+    projectId: string;
+    hidden?: string[];
+    solo?: string;
+  } | null>(null);
   const [maskEditError, setMaskEditError] = useState<string | null>(null);
+  const [draftFormReset, setDraftFormReset] = useState(0);
   const [poseInteropImportFile, setPoseInteropImportFile] =
     useState<File | null>(null);
   const [poseInteropImportFormat, setPoseInteropImportFormat] =
-    useState<PoseInteroperabilityFormat>("slp");
+    useState<PoseInteroperabilityFormat>("nwb");
   const [confirmPoseInteropFrameMapping, setConfirmPoseInteropFrameMapping] =
+    useState(false);
+  const [includeUnreviewedInPoseExport, setIncludeUnreviewedInPoseExport] =
     useState(false);
 
   const [trackingModelId, setTrackingModelId] = useState("");
@@ -236,7 +303,16 @@ export function VideoTrackingWorkspace({
     PoseLandmarkGroup[]
   >([]);
   const [showMovementLines, setShowMovementLines] = useState(true);
-  const [sourceOverlayEnabled, setSourceOverlayEnabled] = useState(false);
+  const [sourceOverlayEnabled, setSourceOverlayEnabled] = useState(
+    entryIntent === "pose",
+  );
+  useEffect(() => {
+    if (entryIntent === "pose") setSourceOverlayEnabled(true);
+  }, [entryIntent]);
+  const [workflowReviewRound, setWorkflowReviewRound] = useState<{
+    videoId: string;
+    roundId?: string;
+  } | null>(null);
   const [previewFrameIndex, setPreviewFrameIndex] = useState(0);
 
   const [groundTruthTrackIds, setGroundTruthTrackIds] = useState<string[]>([]);
@@ -265,30 +341,95 @@ export function VideoTrackingWorkspace({
   const tracksQuery = useQuery({
     queryKey: ["video-tracks", selectedVideoId],
     queryFn: ({ signal }) => getVideoTracks(selectedVideoId, signal),
-    enabled: Boolean(selectedVideoId),
+    enabled: showTrackingTools && Boolean(selectedVideoId),
+    staleTime:
+      workspaceCommand?.type === "open_workflow_pose_review" ? 0 : undefined,
     refetchInterval: 3000,
   });
   const trackingRunsQuery = useQuery({
     queryKey: ["video-tracking-runs", selectedVideoId],
     queryFn: ({ signal }) => getVideoTrackingRuns(selectedVideoId, signal),
-    enabled: Boolean(selectedVideoId),
+    enabled: showTrackingTools && Boolean(selectedVideoId),
     refetchInterval: 1000,
   });
   const selectedTrack = tracksQuery.data?.find(
     (track) => track.id === selectedTrackId,
   );
+  const draftContext = `${project.id}:${selectedVideoId}:${selectedTrackId}`;
+  const draftContextRef = useRef(draftContext);
+  useLayoutEffect(() => {
+    draftContextRef.current = draftContext;
+    setMaskEditError(null);
+  }, [draftContext]);
+  const trackDraft = useVideoTrackDraft(
+    draftContext,
+    selectedTrack,
+    defaultClassId,
+  );
+  const {
+    labelClassId,
+    keyframes,
+    interpolation,
+    status: trackStatus,
+  } = trackDraft.fields;
+  const classVisibilityQuery = useQuery({
+    enabled: showTrackingTools,
+    queryKey: ["class-visibility", project.id],
+    queryFn: ({ signal }) => getClassVisibilityBundle(project.id, signal),
+    refetchOnWindowFocus: false,
+    staleTime: 60_000,
+  });
+  const sessionVisibility =
+    visibility?.projectId === project.id ? visibility : null;
+  const hiddenClassIds = useMemo(
+    () =>
+      resolveClassVisibilityState(
+        "video_tracks",
+        classVisibilityQuery.data,
+        { video_tracks: sessionVisibility?.hidden },
+        project.label_classes.map((labelClass) => labelClass.id),
+      ).hiddenClassIds,
+    [
+      classVisibilityQuery.data,
+      project.label_classes,
+      sessionVisibility?.hidden,
+    ],
+  );
+  const soloClassId = sessionVisibility?.solo;
+  const classIsVisible = useCallback(
+    (classId: string) =>
+      soloClassId ? soloClassId === classId : !hiddenClassIds.includes(classId),
+    [hiddenClassIds, soloClassId],
+  );
+  const selectedTrackHidden = Boolean(
+    selectedTrack && !classIsVisible(selectedTrack.label_class_id),
+  );
+  const visibleTracks = useMemo(
+    () =>
+      (tracksQuery.data ?? []).filter((track) =>
+        classIsVisible(track.label_class_id),
+      ),
+    [classIsVisible, tracksQuery.data],
+  );
+  const editableTrack =
+    (!selectedTrackId || !!selectedTrack) && !selectedTrackHidden;
+  const trackSelectionChanged =
+    selectedTrack?.revision !== undefined &&
+    selectedTrack.revision !== trackDraft.revision;
   const interpolationQuery = useQuery({
     queryKey: ["video-track-interpolation", selectedTrackId],
     queryFn: ({ signal }) =>
       getVideoTrackInterpolation(selectedTrackId, signal),
-    enabled: Boolean(selectedTrackId) && sourceOverlayEnabled,
+    enabled:
+      showTrackingTools && Boolean(selectedTrackId) && sourceOverlayEnabled,
   });
   const analyticsQuery = useQuery({
     queryKey: ["video-track-analytics", selectedTrackId],
     queryFn: ({ signal }) => getVideoTrackAnalytics(selectedTrackId, signal),
-    enabled: Boolean(selectedTrackId),
+    enabled: showTrackingTools && Boolean(selectedTrackId),
   });
   const modelsQuery = useQuery({
+    enabled: showTrackingTools,
     queryKey: ["video-tracking-models", project.id],
     queryFn: ({ signal }) => getTrackingModels(project.id, signal),
   });
@@ -320,6 +461,24 @@ export function VideoTrackingWorkspace({
   const selectedModelPoseSchema = poseLandmarkSchemaFromMetadata(
     selectedTrackingModel?.metadata_json,
   );
+  const checkpointGroups = useMemo(() => {
+    const labels = selectedTrackingModel?.metadata_json.pose_landmark_labels;
+    if (
+      selectedTrackingModel?.provider_name !== "reefpose" ||
+      !Array.isArray(labels) ||
+      !labels.every(
+        (point): point is string => typeof point === "string" && !!point.trim(),
+      )
+    )
+      return [];
+    const groups: PoseLandmarkGroup[] = [];
+    for (const name of labels) {
+      const previous = groups.find((group) => group.name === name);
+      if (previous) previous.count += 1;
+      else groups.push({ name, count: 1 });
+    }
+    return groups;
+  }, [selectedTrackingModel]);
   const rawPoseKeypointShape =
     selectedTrackingModel?.metadata_json.pose_keypoint_shape;
   const poseExpectedLandmarkCount =
@@ -341,6 +500,19 @@ export function VideoTrackingWorkspace({
   const selectedTrackPoseSchema = poseLandmarkSchemaFromMetadata(
     selectedTrack?.metadata_json,
   );
+  const hasVerifiedPoseTracks = tracksQuery.data?.some(
+    (track) =>
+      track.status === "verified" &&
+      poseLandmarkSchemaFromMetadata(track.metadata_json) !== null &&
+      track.keyframes_json.some(
+        (frame) => frame.pose_observations || frame.keypoints,
+      ),
+  );
+  const activeTrackPoseSchema =
+    selectedTrackPoseSchema ??
+    (selectedAnatomySchema
+      ? videoSchemaFromAnatomy(selectedAnatomySchema)
+      : null);
 
   const videoWorkspaceContext = useMemo<VideoWorkspaceContext>(() => {
     const videos = (videosQuery.data ?? []).map((video) => ({
@@ -498,7 +670,8 @@ export function VideoTrackingWorkspace({
     ],
     queryFn: ({ signal }) =>
       getVideoFrameSpatialMetrics(selectedVideoId, previewFrameIndex, signal),
-    enabled: Boolean(selectedVideoId) && sourceOverlayEnabled,
+    enabled:
+      showTrackingTools && Boolean(selectedVideoId) && sourceOverlayEnabled,
   });
 
   const manualGroundTruthTracks = useMemo(
@@ -535,15 +708,12 @@ export function VideoTrackingWorkspace({
   useLayoutEffect(() => {
     const previousVideoId = previousSelectedVideoIdRef.current;
     previousSelectedVideoIdRef.current = selectedVideoId;
-    // The first asynchronously loaded video is not a user-initiated switch.
-    // Do not clear a pose file or its explicit frame-mapping confirmation if
-    // the user starts interacting as soon as the initial video appears.
+    // Initial video hydration can coincide with the first import interaction.
     if (!previousVideoId || previousVideoId === selectedVideoId) return;
     pendingMapSeekRef.current = null;
     setFrameIndex(0);
     setPreviewFrameIndex(0);
     setSelectedTrackId("");
-    setKeyframes([]);
     setMaskEditError(null);
     setGroundTruthTrackIds([]);
     setBenchmarkJobIds([]);
@@ -552,6 +722,7 @@ export function VideoTrackingWorkspace({
     setCopiedReport(null);
     setPoseInteropImportFile(null);
     setConfirmPoseInteropFrameMapping(false);
+    setIncludeUnreviewedInPoseExport(false);
   }, [selectedVideoId]);
   useEffect(() => {
     if (selectedVideo) {
@@ -622,34 +793,18 @@ export function VideoTrackingWorkspace({
     selectedVideo?.metadata_json.extraction_every_n_frames,
     sourceOverlayEnabled,
   ]);
-  useEffect(() => {
-    if (!selectedTrack) {
-      setKeyframes([]);
-      setTrackStatus("verified");
-      setMaskEditError(null);
-      return;
-    }
-    setLabelClassId(selectedTrack.label_class_id);
-    setInterpolation(
-      selectedTrack.interpolation === "hold" ? "hold" : "linear",
-    );
-    setTrackStatus(selectedTrack.status);
-    setKeyframes(sortedKeyframes(selectedTrack.keyframes_json));
-    setMaskEditError(null);
-  }, [selectedTrack]);
-
   const poseInteropImportMutation = useMutation({
     mutationFn: () => {
       if (!selectedVideoId) throw new Error("Choose a video first");
       if (!poseInteropImportFile) {
         throw new Error("Choose a pose interoperability file first");
       }
-      if (!labelClassId) throw new Error("Choose a target identity class");
+      if (!poseImportClassId) throw new Error("Choose a target identity class");
       return importPoseInteroperability(
         selectedVideoId,
         poseInteropImportFormat,
         poseInteropImportFile,
-        labelClassId,
+        poseImportClassId,
         confirmPoseInteropFrameMapping,
       );
     },
@@ -669,6 +824,8 @@ export function VideoTrackingWorkspace({
       setSelectedVideoId(video.id);
       setUploadFile(null);
       setTelemetryFile(null);
+      setTelemetryUtcOffsetMinutes("");
+      setTelemetryUtcOffsetEvidence("");
       setAirdataFile(null);
       setAirdataTimeOffsetSeconds(0);
       setAirdataTimeOffsetEvidence("");
@@ -709,8 +866,25 @@ export function VideoTrackingWorkspace({
           "Nonzero AirData time offsets require alignment evidence",
         );
       }
+      if (
+        telemetryFile &&
+        (telemetryUtcOffsetMinutes.trim() !== "" ||
+          telemetryUtcOffsetEvidence.trim() !== "") &&
+        (telemetryUtcOffsetMinutes.trim() === "" ||
+          !telemetryUtcOffsetEvidence.trim())
+      ) {
+        throw new Error(
+          "DJI SRT UTC alignment requires both a timezone offset and evidence",
+        );
+      }
       return importVideo(project.id, uploadFile, {
         telemetryFile,
+        ...(telemetryUtcOffsetMinutes.trim() === ""
+          ? {}
+          : {
+              telemetryUtcOffsetMinutes: Number(telemetryUtcOffsetMinutes),
+              telemetryUtcOffsetEvidence,
+            }),
         airdataFile,
         airdataTimeOffsetSeconds,
         airdataTimeOffsetEvidence,
@@ -720,6 +894,8 @@ export function VideoTrackingWorkspace({
       setSelectedVideoId(video.id);
       setUploadFile(null);
       setTelemetryFile(null);
+      setTelemetryUtcOffsetMinutes("");
+      setTelemetryUtcOffsetEvidence("");
       setAirdataFile(null);
       setAirdataTimeOffsetSeconds(0);
       setAirdataTimeOffsetEvidence("");
@@ -733,16 +909,21 @@ export function VideoTrackingWorkspace({
     },
   });
   const saveTrackMutation = useMutation({
-    mutationFn: () => {
-      if (!selectedVideoId || !labelClassId || keyframes.length === 0) {
+    mutationFn: (_selection: { context: string; videoId: string }) => {
+      if (
+        !editableTrack ||
+        !selectedVideoId ||
+        !labelClassId ||
+        keyframes.length === 0
+      ) {
         throw new Error(
           "A video, class, and at least one keyframe are required",
         );
       }
       const normalized = sortedKeyframes(keyframes);
-      if (selectedTrack) {
+      if (selectedTrack && trackDraft.revision !== null) {
         return updateVideoTrack(selectedTrack.id, {
-          base_revision: selectedTrack.revision,
+          base_revision: trackDraft.revision,
           label_class_id: labelClassId,
           keyframes: normalized,
           interpolation,
@@ -757,17 +938,30 @@ export function VideoTrackingWorkspace({
         status: trackStatus,
       });
     },
-    onSuccess: async (track) => {
-      setSelectedTrackId(track.id);
+    onSuccess: async (track, selection) => {
+      const queryKey = ["video-tracks", selection.videoId];
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData<VideoTrackRecord[]>(queryKey, (current = []) =>
+        current.some((record) => record.id === track.id)
+          ? current.map((record) => (record.id === track.id ? track : record))
+          : [...current, track],
+      );
+      if (draftContextRef.current === selection.context) {
+        trackDraft.reset();
+        setSelectedTrackId(track.id);
+      }
       await Promise.all([
         queryClient.invalidateQueries({
-          queryKey: ["video-tracks", selectedVideoId],
+          queryKey,
         }),
         queryClient.invalidateQueries({
           queryKey: ["video-track-interpolation", track.id],
         }),
         queryClient.invalidateQueries({
           queryKey: ["video-track-analytics", track.id],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["video-frame-spatial-metrics", selection.videoId],
         }),
       ]);
     },
@@ -779,37 +973,39 @@ export function VideoTrackingWorkspace({
     },
     onSuccess: async () => {
       setSelectedTrackId("");
-      setKeyframes([]);
+      trackDraft.reset();
       await queryClient.invalidateQueries({
         queryKey: ["video-tracks", selectedVideoId],
       });
     },
   });
   const deleteMachineTracksMutation = useMutation({
-    mutationFn: () => {
-      if (!selectedVideoId) throw new Error("Select a video first");
-      return deleteVideoTracks(selectedVideoId, true);
-    },
-    onSuccess: async () => {
-      setSelectedTrackId("");
-      setKeyframes([]);
+    mutationFn: ({
+      videoId,
+    }: {
+      videoId: string;
+      context: string;
+      selectedIsMachine: boolean;
+    }) => deleteVideoTracks(videoId, true),
+    onSuccess: async (_, { videoId, context, selectedIsMachine }) => {
+      if (selectedIsMachine && draftContextRef.current === context) {
+        setSelectedTrackId("");
+        trackDraft.reset();
+      }
       await Promise.all([
         queryClient.invalidateQueries({
-          queryKey: ["video-tracks", selectedVideoId],
+          queryKey: ["video-tracks", videoId],
         }),
         queryClient.invalidateQueries({
-          queryKey: ["video-frame-spatial-metrics", selectedVideoId],
+          queryKey: ["video-frame-spatial-metrics", videoId],
         }),
       ]);
     },
   });
   const deleteModelMutation = useMutation({
-    mutationFn: () => {
-      if (!trackingModelId) throw new Error("Select a model first");
-      return deleteTrackingModel(trackingModelId);
-    },
-    onSuccess: async () => {
-      setTrackingModelId("");
+    mutationFn: (modelId: string) => deleteTrackingModel(modelId),
+    onSuccess: async (_, modelId) => {
+      setTrackingModelId((current) => (current === modelId ? "" : current));
       await queryClient.invalidateQueries({
         queryKey: ["video-tracking-models", project.id],
       });
@@ -884,8 +1080,13 @@ export function VideoTrackingWorkspace({
         confidence: trackingConfidence,
         iou: trackingIou,
         device: trackingDevice,
-        minimum_track_frames: linkDetections ? minimumTrackFrames : 1,
-        link_detections: linkDetections,
+        minimum_track_frames: selectedVideo?.metadata_json?.pose_still_source
+          ? 1
+          : linkDetections
+            ? minimumTrackFrames
+            : 1,
+        link_detections:
+          !selectedVideo?.metadata_json?.pose_still_source && linkDetections,
       });
     },
     onSuccess: async () => {
@@ -964,13 +1165,24 @@ export function VideoTrackingWorkspace({
       ),
     [previewFrameIndex, interpolationQuery.data?.frames],
   );
-  const poseFrame = useMemo(
-    () => keyframes.find((frame) => frame.frame === previewFrameIndex),
-    [keyframes, previewFrameIndex],
+  const poseFrame = selectedTrackHidden
+    ? undefined
+    : keyframes.find((frame) => frame.frame === previewFrameIndex);
+  const selectedOverlayBox =
+    poseFrame?.bbox ?? (trackDraft.dirty ? undefined : overlayFrame?.bbox);
+  const visibleTrackIds = useMemo(
+    () => new Set(visibleTracks.map((track) => track.id)),
+    [visibleTracks],
+  );
+  const overlayObjects = (spatialMetricsQuery.data?.objects ?? []).filter(
+    (object) =>
+      visibleTrackIds.has(object.track_id) &&
+      (object.track_id !== selectedTrackId ||
+        (!trackDraft.dirty && !selectedOverlayBox)),
   );
   const maskOverlays = useMemo(
     () =>
-      (tracksQuery.data ?? []).flatMap((track) => {
+      visibleTracks.flatMap((track) => {
         const trackKeyframes =
           track.id === selectedTrackId ? keyframes : track.keyframes_json;
         const keyframe = trackKeyframes.find(
@@ -984,25 +1196,25 @@ export function VideoTrackingWorkspace({
           polygonIndex,
         }));
       }),
-    [keyframes, previewFrameIndex, selectedTrackId, tracksQuery.data],
+    [keyframes, previewFrameIndex, selectedTrackId, visibleTracks],
   );
   const poseEditorSchema = useMemo(
     () =>
-      selectedTrack && selectedTrackPoseSchema
-        ? editorSchemaForVideoTrack(selectedTrack, selectedTrackPoseSchema)
+      selectedTrack && activeTrackPoseSchema
+        ? editorSchemaForVideoTrack(selectedTrack, activeTrackPoseSchema)
         : null,
-    [selectedTrack, selectedTrackPoseSchema],
+    [activeTrackPoseSchema, selectedTrack],
   );
   const poseEditorPose = useMemo(
     () =>
-      selectedTrack && poseFrame && selectedTrackPoseSchema
+      selectedTrack && poseFrame && activeTrackPoseSchema
         ? poseInstanceFromVideoKeyframe(
             selectedTrack,
             poseFrame,
-            selectedTrackPoseSchema,
+            activeTrackPoseSchema,
           )
         : null,
-    [poseFrame, selectedTrack, selectedTrackPoseSchema],
+    [activeTrackPoseSchema, poseFrame, selectedTrack],
   );
   const extractionStride = Number(
     selectedVideo?.metadata_json.extraction_every_n_frames ?? everyNFrames,
@@ -1010,7 +1222,6 @@ export function VideoTrackingWorkspace({
   const error =
     uploadMutation.error ??
     extractionMutation.error ??
-    saveTrackMutation.error ??
     deleteTrackMutation.error ??
     deleteMachineTracksMutation.error ??
     deleteModelMutation.error ??
@@ -1023,8 +1234,13 @@ export function VideoTrackingWorkspace({
     trackingRunsQuery.error;
 
   async function savePoseFrameReview(request: PoseSaveRequest) {
-    if (!selectedTrack || !selectedTrackPoseSchema || !poseFrame) {
+    if (!selectedTrack || !activeTrackPoseSchema || !poseFrame) {
       throw new Error("Select a persisted pose track keyframe first");
+    }
+    if (trackDraft.dirty || saveTrackMutation.isPending) {
+      throw new Error(
+        "Save or cancel track edits before saving a pose correction",
+      );
     }
 
     if (
@@ -1039,7 +1255,7 @@ export function VideoTrackingWorkspace({
 
     const correctedFrame = correctedVideoKeyframeFromPoseSave(
       poseFrame,
-      selectedTrackPoseSchema,
+      activeTrackPoseSchema,
       request,
     );
     const correctedFrames = sortedKeyframes(
@@ -1053,6 +1269,15 @@ export function VideoTrackingWorkspace({
       keyframes: correctedFrames,
       interpolation: selectedTrack.interpolation === "hold" ? "hold" : "linear",
       status: selectedTrack.status,
+      ...(selectedAnatomySchema && !selectedTrackPoseSchema
+        ? {
+            pose_schema_binding: {
+              schema_id: selectedAnatomySchema.id,
+              schema_revision: selectedAnatomySchema.revision,
+              content_hash: selectedAnatomySchema.content_hash,
+            },
+          }
+        : {}),
     });
     const persistedFrame = updatedTrack.keyframes_json.find(
       (frame) => frame.frame === poseFrame.frame,
@@ -1061,7 +1286,7 @@ export function VideoTrackingWorkspace({
       throw new Error("Saved track did not return the corrected pose keyframe");
     }
 
-    setKeyframes(sortedKeyframes(updatedTrack.keyframes_json));
+    trackDraft.reset();
 
     if (activePoseActiveLearningCandidate) {
       try {
@@ -1115,7 +1340,7 @@ export function VideoTrackingWorkspace({
     return poseInstanceFromVideoKeyframe(
       updatedTrack,
       persistedFrame,
-      selectedTrackPoseSchema,
+      activeTrackPoseSchema,
     );
   }
 
@@ -1124,16 +1349,22 @@ export function VideoTrackingWorkspace({
     field: "frame" | "x" | "y" | "width" | "height",
     value: number,
   ) {
-    setKeyframes((current) =>
-      current.map((keyframe, keyframeIndex) => {
-        if (keyframeIndex !== index) return keyframe;
-        if (field === "frame") return { ...keyframe, frame: value };
+    trackDraft.change((current) => {
+      const keyframe = current.keyframes[index];
+      if (!keyframe) return current;
+      const keyframes = [...current.keyframes];
+      if (field === "frame") {
+        if (keyframe.frame === value) return current;
+        keyframes[index] = { ...keyframe, frame: value };
+      } else {
         const bbox = [...keyframe.bbox] as [number, number, number, number];
         const bboxIndex = { x: 0, y: 1, width: 2, height: 3 }[field];
+        if (bbox[bboxIndex] === value) return current;
         bbox[bboxIndex] = value;
-        return { ...keyframe, bbox };
-      }),
-    );
+        keyframes[index] = { ...keyframe, bbox };
+      }
+      return { ...current, keyframes };
+    });
   }
 
   function updateKeyframeMaskPolygons(index: number, value: string) {
@@ -1144,13 +1375,18 @@ export function VideoTrackingWorkspace({
         selectedVideo.width_px,
         selectedVideo.height_px,
       );
-      setKeyframes((current) =>
-        current.map((keyframe, keyframeIndex) =>
-          keyframeIndex === index
-            ? { ...keyframe, mask_polygons: maskPolygons }
-            : keyframe,
-        ),
-      );
+      trackDraft.change((current) => {
+        const keyframe = current.keyframes[index];
+        if (
+          !keyframe ||
+          JSON.stringify(maskPolygons ?? []) ===
+            JSON.stringify(keyframe.mask_polygons ?? [])
+        )
+          return current;
+        const keyframes = [...current.keyframes];
+        keyframes[index] = { ...keyframe, mask_polygons: maskPolygons };
+        return { ...current, keyframes };
+      });
       setMaskEditError(null);
     } catch (error) {
       setMaskEditError(
@@ -1246,8 +1482,115 @@ export function VideoTrackingWorkspace({
     ) {
       return;
     }
+    if (
+      workspaceCommand.type === "select_model" &&
+      !(modelsQuery.data ?? []).some(
+        (model) => model.id === workspaceCommand.modelId,
+      )
+    ) {
+      return;
+    }
+
+    if (
+      (workspaceCommand.type === "select_video" ||
+        workspaceCommand.type === "open_comparison_frame" ||
+        workspaceCommand.type === "open_pose_evidence" ||
+        workspaceCommand.type === "open_workflow_pose_review") &&
+      videosQuery.data === undefined
+    ) {
+      return;
+    }
+
+    if (
+      workspaceCommand.type === "open_pose_evidence" ||
+      workspaceCommand.type === "open_comparison_frame" ||
+      workspaceCommand.type === "open_workflow_pose_review"
+    ) {
+      const targetExists = videosQuery.data?.some(
+        (video) => video.id === workspaceCommand.videoId,
+      );
+      if (targetExists && selectedVideo?.id !== workspaceCommand.videoId) {
+        setSelectedVideoId(workspaceCommand.videoId);
+        return;
+      }
+      if (
+        targetExists &&
+        (workspaceCommand.type === "open_workflow_pose_review" ||
+          (workspaceCommand.type === "open_pose_evidence" &&
+            workspaceCommand.sourceTrackId)) &&
+        !tracksQuery.data
+      )
+        return;
+      if (
+        targetExists &&
+        workspaceCommand.type === "open_workflow_pose_review" &&
+        !tracksQuery.isFetchedAfterMount &&
+        !tracksQuery.data?.some(
+          (track) => track.id === workspaceCommand.trackId,
+        )
+      ) {
+        // A replay can create another track while this recording's prior list is cached.
+        return;
+      }
+    }
 
     lastWorkspaceCommandIdRef.current = workspaceCommand.id;
+
+    if (
+      workspaceCommand.type === "open_comparison_frame" &&
+      selectedVideo?.id === workspaceCommand.videoId
+    ) {
+      const frame = Math.min(
+        Math.max(
+          0,
+          workspaceCommand.frameIndex ??
+            Math.round((workspaceCommand.seconds ?? 0) * selectedVideo.fps),
+        ),
+        Math.max(0, selectedVideo.frame_count - 1),
+      );
+      seekVideoFromMap(
+        frame,
+        workspaceCommand.seconds ??
+          (selectedVideo.fps > 0 ? frame / selectedVideo.fps : 0),
+      );
+      setPreviewFrameIndex(frame);
+    }
+
+    if (
+      workspaceCommand.type === "open_pose_evidence" &&
+      selectedVideo?.id === workspaceCommand.videoId
+    ) {
+      const frame = Math.min(
+        workspaceCommand.frameIndex,
+        Math.max(0, selectedVideo.frame_count - 1),
+      );
+      seekVideoFromMap(
+        frame,
+        selectedVideo.fps > 0 ? frame / selectedVideo.fps : 0,
+      );
+      setPreviewFrameIndex(frame);
+      if (
+        tracksQuery.data?.some(
+          (track) => track.id === workspaceCommand.sourceTrackId,
+        )
+      ) {
+        setSelectedTrackId(workspaceCommand.sourceTrackId ?? "");
+      }
+      setPoseEvidence(workspaceCommand);
+    }
+
+    if (
+      workspaceCommand.type === "open_workflow_pose_review" &&
+      selectedVideo?.id === workspaceCommand.videoId &&
+      tracksQuery.data?.some((track) => track.id === workspaceCommand.trackId)
+    ) {
+      setSelectedTrackId(workspaceCommand.trackId);
+      setSourceOverlayEnabled(true);
+      setWorkflowReviewRound({
+        videoId: workspaceCommand.videoId,
+        roundId: workspaceCommand.roundId,
+      });
+    }
 
     if (workspaceCommand.type === "select_video") {
       if (
@@ -1270,6 +1613,17 @@ export function VideoTrackingWorkspace({
       }
     }
 
+    if (workspaceCommand.type === "select_model") {
+      if (
+        (modelsQuery.data ?? []).some(
+          (model) => model.id === workspaceCommand.modelId,
+        )
+      ) {
+        setTrackingModelId(workspaceCommand.modelId);
+        setTrackingMode("auto");
+      }
+    }
+
     if (workspaceCommand.type === "seek_frame" && selectedVideo) {
       const clampedFrame = Math.min(
         Math.max(0, Math.round(workspaceCommand.frameIndex)),
@@ -1286,164 +1640,182 @@ export function VideoTrackingWorkspace({
     onWorkspaceCommandHandled?.(workspaceCommand.id);
   }, [
     onWorkspaceCommandHandled,
+    modelsQuery.data,
     selectedVideo,
     tracksQuery.data,
+    tracksQuery.isFetchedAfterMount,
     videosQuery.data,
     workspaceCommand,
   ]);
 
-  return (
-    <div
-      className="management-grid"
-      data-testid="video-tracking-workspace"
+  function openPoseInference(modelId?: string) {
+    const model = (modelsQuery.data ?? []).find(
+      (m) => m.id === modelId && m.task === "pose",
+    );
+    if (model) {
+      setTrackingMode("auto");
+      setTrackingModelId(model.id);
+      setHandoffMessage(
+        `Selected ${model.display_name}. Review the video and settings before running tracking.`,
+      );
+    } else {
+      setHandoffMessage(
+        modelId
+          ? "This pose checkpoint is unavailable. Choose a registered pose model."
+          : "Choose or confirm a pose model before running tracking.",
+      );
+    }
+    trackingModelSelect.current?.scrollIntoView?.({ block: "center" });
+    trackingModelSelect.current?.focus({ preventScroll: true });
+  }
 
-      data-geographic-analytics-status={geographicMovementAnalyticsState.status}
-      data-geographic-analytics-track-id={
-        geographicMovementAnalyticsState.trackId ?? ""
-      }
-    >
-      <section className="management-card workspace-guide-card">
-        <div>
-          <p className="eyebrow">Video &amp; tracking</p>
-          <h3>From video to reviewed tracks</h3>
-          <p className="muted-copy">
-            Import once, extract only the frames you need for review, run
-            automated tracking, then verify/edit tracks before using behavior or
-            benchmark metrics.
+  const managedVideoSection = (
+    <section id="pose-media-source" className="management-card">
+      {entryIntent === "media" && (
+        <VideoCollection
+          videos={videosQuery.data ?? []}
+          selected={selectedVideoId}
+          onSelect={setSelectedVideoId}
+          disabled={trackDraft.dirty || saveTrackMutation.isPending}
+        />
+      )}
+      <h3>Managed videos</h3>
+      {desktopMode && (
+        <div className="workspace-guide compact">
+          <div>
+            <strong>Automatic telemetry import</strong>
+            <p className="annotation-helper">
+              Select a local video and ReefVision will automatically attach its
+              matching DJI SRT and the single valid sibling AirData CSV when
+              available. Manual inputs below remain available as overrides.
+            </p>
+            <button
+              type="button"
+              onClick={() => void chooseDesktopVideo()}
+              disabled={desktopPathMutation.isPending}
+            >
+              {desktopPathMutation.isPending
+                ? "Importing video..."
+                : "Choose video ? auto SRT/AirData"}
+            </button>
+            {desktopPathMutation.error && (
+              <p className="form-error">{desktopPathMutation.error.message}</p>
+            )}
+          </div>
+        </div>
+      )}
+      <label>
+        Video file
+        <input
+          type="file"
+          accept="video/*,.avi,.m4v,.mkv,.mov,.mp4,.webm"
+          onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)}
+        />
+      </label>
+      <label>
+        DJI SRT telemetry (optional)
+        <input
+          type="file"
+          accept=".srt,text/plain,application/x-subrip"
+          onChange={(event) =>
+            setTelemetryFile(event.target.files?.[0] ?? null)
+          }
+        />
+      </label>
+      {telemetryFile && (
+        <div className="workspace-guide compact">
+          <label>
+            SRT wall-clock UTC offset (minutes, optional)
+            <input
+              type="number"
+              min={-840}
+              max={840}
+              step={1}
+              value={telemetryUtcOffsetMinutes}
+              onChange={(event) =>
+                setTelemetryUtcOffsetMinutes(event.target.value)
+              }
+            />
+          </label>
+          <label>
+            SRT timezone evidence
+            <textarea
+              value={telemetryUtcOffsetEvidence}
+              onChange={(event) =>
+                setTelemetryUtcOffsetEvidence(event.target.value)
+              }
+              placeholder="Describe the field log or source metadata establishing this offset."
+            />
+          </label>
+          <p className="annotation-helper">
+            SRT wall-clock text has no timezone. ReefVision only derives UTC
+            when both an explicit offset and independent evidence are saved;
+            otherwise absolute UTC remains unavailable.
           </p>
         </div>
-        <div
-          className="workspace-guide compact"
-          aria-label="Video tracking workflow"
-        >
-          <div className="workspace-guide-step">
-            <span>1</span>
-            <div>
-              <strong>Import</strong>
-              <small>Select a managed video.</small>
-            </div>
-          </div>
-          <div className="workspace-guide-step">
-            <span>2</span>
-            <div>
-              <strong>Track</strong>
-              <small>Run or edit object tracks.</small>
-            </div>
-          </div>
-          <div className="workspace-guide-step">
-            <span>3</span>
-            <div>
-              <strong>Review</strong>
-              <small>Verify keyframes and identities.</small>
-            </div>
-          </div>
-          <div className="workspace-guide-step">
-            <span>4</span>
-            <div>
-              <strong>Analyze</strong>
-              <small>Use science and benchmark outputs.</small>
-            </div>
-          </div>
+      )}
+      <label>
+        AirData CSV telemetry (optional)
+        <input
+          type="file"
+          accept=".csv,text/csv"
+          onChange={(event) => setAirdataFile(event.target.files?.[0] ?? null)}
+        />
+      </label>
+      {airdataFile && (
+        <div className="workspace-guide compact">
+          <label>
+            AirData time offset (seconds)
+            <input
+              type="number"
+              step="0.01"
+              value={airdataTimeOffsetSeconds}
+              onChange={(event) =>
+                setAirdataTimeOffsetSeconds(Number(event.target.value))
+              }
+            />
+          </label>
+          <label>
+            Alignment evidence
+            <textarea
+              value={airdataTimeOffsetEvidence}
+              onChange={(event) =>
+                setAirdataTimeOffsetEvidence(event.target.value)
+              }
+              placeholder="Describe how this AirData/video offset was established."
+            />
+          </label>
+          <p className="annotation-helper">
+            Use 0 when AirData time already matches video-relative time. Any
+            nonzero offset requires evidence and is persisted with the video.
+          </p>
         </div>
-      </section>
-      <section className="management-card">
-        <p className="eyebrow">Research workflow</p>
-        <h3>Managed videos</h3>
-        {desktopMode && (
-          <div className="workspace-guide compact">
-            <div>
-              <strong>Automatic telemetry import</strong>
-              <p className="annotation-helper">
-                Select a local video and ReefVision will automatically attach
-                its matching DJI SRT and the single valid sibling AirData CSV
-                when available. Manual inputs below remain available as
-                overrides.
-              </p>
-              <button
-                type="button"
-                onClick={() => void chooseDesktopVideo()}
-                disabled={desktopPathMutation.isPending}
-              >
-                {desktopPathMutation.isPending
-                  ? "Importing video..."
-                  : "Choose video ? auto SRT/AirData"}
-              </button>
-              {desktopPathMutation.error && (
-                <p className="form-error">
-                  {desktopPathMutation.error.message}
-                </p>
-              )}
-            </div>
-          </div>
-        )}
-        <label>
-          Video file
-          <input
-            type="file"
-            accept="video/*,.avi,.m4v,.mkv,.mov,.mp4,.webm"
-            onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)}
-          />
-        </label>
-        <label>
-          DJI SRT telemetry (optional)
-          <input
-            type="file"
-            accept=".srt,text/plain,application/x-subrip"
-            onChange={(event) =>
-              setTelemetryFile(event.target.files?.[0] ?? null)
-            }
-          />
-        </label>
-        <label>
-          AirData CSV telemetry (optional)
-          <input
-            type="file"
-            accept=".csv,text/csv"
-            onChange={(event) =>
-              setAirdataFile(event.target.files?.[0] ?? null)
-            }
-          />
-        </label>
-        {airdataFile && (
-          <div className="workspace-guide compact">
-            <label>
-              AirData time offset (seconds)
-              <input
-                type="number"
-                step="0.01"
-                value={airdataTimeOffsetSeconds}
-                onChange={(event) =>
-                  setAirdataTimeOffsetSeconds(Number(event.target.value))
-                }
-              />
-            </label>
-            <label>
-              Alignment evidence
-              <textarea
-                value={airdataTimeOffsetEvidence}
-                onChange={(event) =>
-                  setAirdataTimeOffsetEvidence(event.target.value)
-                }
-                placeholder="Describe how this AirData/video offset was established."
-              />
-            </label>
-            <p className="annotation-helper">
-              Use 0 when AirData time already matches video-relative time. Any
-              nonzero offset requires evidence and is persisted with the video.
-            </p>
-          </div>
-        )}
-        <button
-          type="button"
-          disabled={!uploadFile || uploadMutation.isPending}
-          onClick={() => uploadMutation.mutate()}
-        >
-          {uploadMutation.isPending ? "Importing..." : "Import video"}
-        </button>
+      )}
+      <button
+        type="button"
+        disabled={!uploadFile || uploadMutation.isPending}
+        onClick={() => uploadMutation.mutate()}
+      >
+        {uploadMutation.isPending ? "Importing..." : "Import video"}
+      </button>
+      {showTrackingTools && (
+        <GalleryPoseStill
+          projectId={project.id}
+          disabled={trackDraft.dirty || saveTrackMutation.isPending}
+          onOpen={(id) => {
+            setSelectedVideoId(id);
+            void queryClient.invalidateQueries({
+              queryKey: ["videos", project.id],
+            });
+          }}
+        />
+      )}
+      {entryIntent !== "media" && (
         <label>
           Video
           <select
             value={selectedVideoId}
+            disabled={trackDraft.dirty || saveTrackMutation.isPending}
             onChange={(event) => setSelectedVideoId(event.target.value)}
           >
             {(videosQuery.data ?? []).map((video) => (
@@ -1453,8 +1825,25 @@ export function VideoTrackingWorkspace({
             ))}
           </select>
         </label>
-        {selectedVideo && (
-          <>
+      )}
+      {selectedVideo && (
+        <>
+          {typeof (
+            selectedVideo.metadata_json?.pose_still_source as
+              { image_id?: string } | undefined
+          )?.image_id === "string" ? (
+            <img
+              alt={selectedVideo.original_filename}
+              src={imageDisplayUrl(
+                (
+                  selectedVideo.metadata_json.pose_still_source as {
+                    image_id: string;
+                  }
+                ).image_id,
+              )}
+              style={{ width: "100%", maxHeight: 360, objectFit: "contain" }}
+            />
+          ) : (
             <video
               ref={videoRef}
               controls
@@ -1467,106 +1856,219 @@ export function VideoTrackingWorkspace({
               }
               style={{ width: "100%", maxHeight: 360 }}
             />
-            <p className="annotation-helper">
-              {selectedVideo.width_px}×{selectedVideo.height_px} |{" "}
-              {selectedVideo.frame_count.toLocaleString()} frames |{" "}
-              {selectedVideo.fps.toFixed(3)} fps
-            </p>
-            <p className="annotation-helper">
-              SRT:{" "}
-              {selectedVideo.telemetry.available
-                ? `${selectedVideo.telemetry.sample_count.toLocaleString()} samples`
-                : "not available"}{" "}
-              | AirData:{" "}
-              {selectedVideo.airdata_telemetry.available
-                ? `${selectedVideo.airdata_telemetry.sample_count.toLocaleString()} samples`
-                : "not available"}
-              {selectedVideo.airdata_telemetry.available
-                ? ` | offset ${selectedVideo.airdata_alignment.time_offset_s.toFixed(2)} s`
-                : ""}
-            </p>
-            <div
-              className="workspace-guide compact"
-              aria-label="Georeferencing readiness"
-            >
-              <div>
-                <strong>Georeferencing</strong>
-                {georeferencingReadinessQuery.isLoading && (
-                  <p className="annotation-helper">Checking readiness...</p>
-                )}
-                {georeferencingReadinessQuery.error && (
-                  <p className="error-copy">
-                    {georeferencingReadinessQuery.error.message}
+          )}
+          <p className="annotation-helper">
+            {selectedVideo.width_px}×{selectedVideo.height_px} |{" "}
+            {selectedVideo.metadata_json?.pose_still_source
+              ? "Gallery still · original pixels · no temporal measurements"
+              : `${selectedVideo.frame_count.toLocaleString()} frames | ${selectedVideo.fps.toFixed(3)} fps`}
+          </p>
+          <p className="annotation-helper">
+            SRT:{" "}
+            {selectedVideo.telemetry.available
+              ? `${selectedVideo.telemetry.sample_count.toLocaleString()} samples`
+              : "not available"}{" "}
+            | AirData:{" "}
+            {selectedVideo.airdata_telemetry.available
+              ? `${selectedVideo.airdata_telemetry.sample_count.toLocaleString()} samples`
+              : "not available"}
+            {selectedVideo.airdata_telemetry.available
+              ? ` | offset ${selectedVideo.airdata_alignment.time_offset_s.toFixed(2)} s`
+              : ""}
+          </p>
+          <p className="annotation-helper">
+            Absolute SRT time:{" "}
+            {selectedVideo.telemetry.utc_offset_minutes !== undefined &&
+            selectedVideo.telemetry.utc_offset_minutes !== null
+              ? `evidence-backed UTC offset ${selectedVideo.telemetry.utc_offset_minutes} min · ${selectedVideo.telemetry.wall_clock_sample_count ?? 0} wall-clock samples · ${selectedVideo.telemetry.utc_offset_evidence ?? "evidence unavailable"} · ${selectedVideo.telemetry.content_sha256?.slice(0, 12) ?? "unhashed"}…`
+              : "unavailable; the SRT wall clock is not assigned a timezone without explicit evidence"}
+          </p>
+          <div
+            className="workspace-guide compact"
+            aria-label="Georeferencing readiness"
+          >
+            <div>
+              <strong>Georeferencing</strong>
+              {georeferencingReadinessQuery.isLoading && (
+                <p className="annotation-helper">Checking readiness...</p>
+              )}
+              {georeferencingReadinessQuery.error && (
+                <p className="error-copy">
+                  {georeferencingReadinessQuery.error.message}
+                </p>
+              )}
+              {georeferencingReadinessQuery.data && (
+                <>
+                  <p className="annotation-helper">
+                    Status:{" "}
+                    <strong>
+                      {georeferencingReadinessLabel(
+                        georeferencingReadinessQuery.data.state,
+                      )}
+                    </strong>
                   </p>
-                )}
-                {georeferencingReadinessQuery.data && (
-                  <>
-                    <p className="annotation-helper">
-                      Status:{" "}
-                      <strong>
-                        {georeferencingReadinessLabel(
-                          georeferencingReadinessQuery.data.state,
-                        )}
-                      </strong>
-                    </p>
-                    <p className="annotation-helper">
-                      Sync:{" "}
-                      {
-                        georeferencingReadinessQuery.data
-                          .synchronized_frame_count
-                      }
-                      /{georeferencingReadinessQuery.data.sampled_frame_count}{" "}
-                      representative frames
-                      {georeferencingReadinessQuery.data
-                        .maximum_sync_error_s !== null
-                        ? ` | max ${(
-                            georeferencingReadinessQuery.data
-                              .maximum_sync_error_s * 1000
-                          ).toFixed(1)} ms`
-                        : ""}
-                    </p>
-                    {georeferencingReadinessQuery.data.issues.length > 0 && (
-                      <ul>
-                        {georeferencingReadinessQuery.data.issues.map(
-                          (issue) => (
-                            <li key={issue.code}>{issue.message}</li>
-                          ),
-                        )}
-                      </ul>
-                    )}
-                  </>
-                )}
+                  <p className="annotation-helper">
+                    Sync:{" "}
+                    {georeferencingReadinessQuery.data.synchronized_frame_count}
+                    /{georeferencingReadinessQuery.data.sampled_frame_count}{" "}
+                    representative frames
+                    {georeferencingReadinessQuery.data.maximum_sync_error_s !==
+                    null
+                      ? ` | max ${(
+                          georeferencingReadinessQuery.data
+                            .maximum_sync_error_s * 1000
+                        ).toFixed(1)} ms`
+                      : ""}
+                  </p>
+                  {georeferencingReadinessQuery.data.issues.length > 0 && (
+                    <ul>
+                      {georeferencingReadinessQuery.data.issues.map((issue) => (
+                        <li key={issue.code}>{issue.message}</li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+          <label>
+            Extract every N frames
+            <input
+              type="number"
+              min={1}
+              value={everyNFrames}
+              onChange={(event) => setEveryNFrames(Number(event.target.value))}
+            />
+          </label>
+          <button
+            type="button"
+            disabled={extractionMutation.isPending}
+            onClick={() => extractionMutation.mutate()}
+          >
+            {extractionMutation.isPending
+              ? "Queuing..."
+              : "Extract review frames"}
+          </button>
+        </>
+      )}
+    </section>
+  );
+  if (entryIntent === "media") {
+    return (
+      <div
+        className="management-grid video-workbench video-intent-media"
+        data-testid="video-tracking-workspace"
+      >
+        {confirmationDialog}
+        {managedVideoSection}
+        {error instanceof Error && (
+          <p className="form-error" role="alert">
+            {error.message}
+          </p>
+        )}
+      </div>
+    );
+  }
+  return (
+    <div
+      className={`management-grid video-workbench video-intent-${entryIntent}`}
+      data-testid="video-tracking-workspace"
+      data-geographic-analytics-status={geographicMovementAnalyticsState.status}
+      data-geographic-analytics-track-id={
+        geographicMovementAnalyticsState.trackId ?? ""
+      }
+    >
+      {confirmationDialog}
+      {entryIntent === "pose" && guidedStudy && (
+        <FirstPoseStudyPanel
+          project={project}
+          video={selectedVideo}
+          schema={selectedAnatomySchema}
+          tracks={tracksQuery.data ?? []}
+          selectedTrack={selectedTrack}
+          frame={previewFrameIndex}
+          models={modelsQuery.data ?? []}
+          step={studyStep}
+          preferredModel={studyModelId}
+          onTrack={setSelectedTrackId}
+          onPrepare={() => extractionMutation.mutate()}
+          preparing={
+            extractionMutation.isPending ||
+            selectedVideo?.status === "extracting"
+          }
+          onInference={openPoseInference}
+        />
+      )}
+      {entryIntent === "pose" && (
+        <nav
+          className="video-workbench-links"
+          aria-label="Keypoint annotation tools"
+        >
+          <a href="#pose-media-source">Choose a source</a>
+          <a href="#pose-source-frame">Source frame</a>
+          <a href="#pose-edit-tracks">Animal tracks and keyframes</a>
+          <a href="#pose-anatomy">Anatomy schema</a>
+        </nav>
+      )}
+      {entryIntent === "tracking" && (
+        <section className="management-card workspace-guide-card">
+          <div>
+            <p className="eyebrow">Video &amp; tracking</p>
+            <h3>From video to reviewed tracks</h3>
+            <p className="muted-copy">
+              Import once, extract only the frames you need for review, run
+              automated tracking, then verify/edit tracks before using behavior
+              or benchmark metrics.
+            </p>
+          </div>
+          <div
+            className="workspace-guide compact"
+            aria-label="Video tracking workflow"
+          >
+            <div className="workspace-guide-step">
+              <span>1</span>
+              <div>
+                <strong>Import</strong>
+                <small>Select a managed video.</small>
               </div>
             </div>
-            <label>
-              Extract every N frames
-              <input
-                type="number"
-                min={1}
-                value={everyNFrames}
-                onChange={(event) =>
-                  setEveryNFrames(Number(event.target.value))
-                }
-              />
-            </label>
-            <button
-              type="button"
-              disabled={extractionMutation.isPending}
-              onClick={() => extractionMutation.mutate()}
-            >
-              {extractionMutation.isPending
-                ? "Queuing..."
-                : "Extract review frames"}
-            </button>
-          </>
-        )}
-      </section>
+            <div className="workspace-guide-step">
+              <span>2</span>
+              <div>
+                <strong>Track</strong>
+                <small>Run or edit object tracks.</small>
+              </div>
+            </div>
+            <div className="workspace-guide-step">
+              <span>3</span>
+              <div>
+                <strong>Review</strong>
+                <small>Verify keyframes and identities.</small>
+              </div>
+            </div>
+            <div className="workspace-guide-step">
+              <span>4</span>
+              <div>
+                <strong>Analyze</strong>
+                <small>Use science and benchmark outputs.</small>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+      {entryIntent === "tracking" && (
+        <AnatomySkeletonDesigner
+          projectId={project.id}
+          onSchemaSelected={setSelectedAnatomySchema}
+        />
+      )}
+      {managedVideoSection}
 
       {selectedVideo && (
         <GeoreferencingSetupPanel project={project} video={selectedVideo} />
       )}
 
-      <section className="management-card">
+      <section id="pose-source-frame" className="management-card">
         <p className="eyebrow">Frame review</p>
         <h3>Source-coordinate overlay</h3>
         <label className="annotation-selection-row">
@@ -1581,9 +2083,8 @@ export function VideoTrackingWorkspace({
           <span>Enable source-coordinate overlay</span>
         </label>
         <p className="annotation-helper">
-          Disabled by default to avoid repeatedly loading full-resolution still
-          frames while the video or frame slider is moving. Preview loads are
-          debounced while enabled.
+          Review and edit at the original frame dimensions. Previews update
+          after the frame slider stops.
         </p>
         {selectedVideo && sourceOverlayEnabled ? (
           <>
@@ -1632,9 +2133,10 @@ export function VideoTrackingWorkspace({
                     height: "100%",
                   }}
                 >
-                  {(spatialMetricsQuery.data?.objects ?? []).map((object) => (
+                  {overlayObjects.map((object) => (
                     <rect
                       key={object.track_id}
+                      data-track-id={object.track_id}
                       x={object.bbox[0]}
                       y={object.bbox[1]}
                       width={object.bbox[2]}
@@ -1649,15 +2151,17 @@ export function VideoTrackingWorkspace({
                       vectorEffect="non-scaling-stroke"
                     />
                   ))}
-                  {overlayFrame &&
-                    !(spatialMetricsQuery.data?.objects ?? []).some(
+                  {editableTrack &&
+                    selectedOverlayBox &&
+                    !overlayObjects.some(
                       (object) => object.track_id === selectedTrackId,
                     ) && (
                       <rect
-                        x={overlayFrame.bbox[0]}
-                        y={overlayFrame.bbox[1]}
-                        width={overlayFrame.bbox[2]}
-                        height={overlayFrame.bbox[3]}
+                        data-track-id={selectedTrackId || undefined}
+                        x={selectedOverlayBox[0]}
+                        y={selectedOverlayBox[1]}
+                        width={selectedOverlayBox[2]}
+                        height={selectedOverlayBox[3]}
                         fill="none"
                         stroke="var(--accent-color, #2563eb)"
                         strokeWidth={4}
@@ -1719,10 +2223,10 @@ export function VideoTrackingWorkspace({
                   Pose landmarks on this frame:{" "}
                   {poseFrame?.keypoints?.length ?? 0}
                 </p>
-                {selectedTrackPoseSchema && (
+                {activeTrackPoseSchema && (
                   <p className="annotation-helper">
                     Landmark schema:{" "}
-                    {selectedTrackPoseSchema.groups
+                    {activeTrackPoseSchema.groups
                       .map((group) => `${group.name} × ${group.count}`)
                       .join(" · ")}
                   </p>
@@ -1730,9 +2234,18 @@ export function VideoTrackingWorkspace({
               </>
             )}
             <PoseActiveLearningPanel
+              {...{ onOpenPoseInference: openPoseInference }}
+              initialSourceModelId={guidedStudy ? studyModelId : undefined}
+              key={`${selectedVideo.id}/${workflowReviewRound?.roundId ?? ""}`}
               projectId={project.id}
               videoId={selectedVideo.id}
+              initialRoundId={
+                workflowReviewRound?.videoId === selectedVideo.id
+                  ? workflowReviewRound.roundId
+                  : undefined
+              }
               activeCandidateId={activePoseActiveLearningCandidate?.id ?? null}
+              selectedTrack={selectedTrack ?? undefined}
               onOpenCandidate={(candidate) => {
                 setActivePoseActiveLearningCandidate(candidate);
                 setSelectedTrackId(candidate.video_track_id);
@@ -1743,14 +2256,15 @@ export function VideoTrackingWorkspace({
 
             {selectedVideo.frame_directory_path &&
               selectedTrack &&
-              selectedTrackPoseSchema &&
+              activeTrackPoseSchema &&
               poseEditorSchema &&
               poseEditorPose &&
-              ((poseFrame?.keypoints?.length ?? 0) > 0 ||
-                (poseFrame?.pose_observations?.length ?? 0) > 0) && (
+              poseFrame && (
                 <div className="workspace-guide compact">
                   <div>
-                    <strong>Pose review editor</strong>
+                    <strong id="pose-manual-landmarks">
+                      Pose review editor
+                    </strong>
                     <p className="annotation-helper">
                       Model landmarks are editable here. Moving a model landmark
                       marks it corrected; saving writes both compatible
@@ -1774,7 +2288,7 @@ export function VideoTrackingWorkspace({
                   />
                 </div>
               )}
-            {selectedTrack && selectedTrackPoseSchema && (
+            {selectedTrack && activeTrackPoseSchema && (
               <PoseTemporalReviewPanel
                 trackId={selectedTrack.id}
                 frameIndex={frameIndex}
@@ -1784,7 +2298,7 @@ export function VideoTrackingWorkspace({
                 }}
               />
             )}
-            {selectedTrack && selectedTrackPoseSchema && (
+            {selectedTrack && activeTrackPoseSchema && (
               <PoseVisualizationPanel
                 trackId={selectedTrack.id}
                 frameIndex={previewFrameIndex}
@@ -1843,6 +2357,79 @@ export function VideoTrackingWorkspace({
         )}
       </section>
 
+      {selectedVideo &&
+        (tracksQuery.data ?? []).some((track) =>
+          Boolean(poseLandmarkSchemaFromMetadata(track.metadata_json)),
+        ) && (
+          <>
+            <PoseIdentityReviewPanel
+              key={`identity-${selectedVideo.id}-${poseEvidence?.videoId === selectedVideo.id ? poseEvidence.id : ""}`}
+              evidence={
+                poseEvidence?.videoId === selectedVideo.id ? poseEvidence : null
+              }
+              projectId={project.id}
+              videoId={selectedVideo.id}
+              frameIndex={frameIndex}
+              tracks={tracksQuery.data ?? []}
+              onFrameChange={(nextFrame) => {
+                setFrameIndex(nextFrame);
+                setPreviewFrameIndex(nextFrame);
+              }}
+            />
+            <BiologicalMovementPanel
+              key={`movement-${selectedVideo.id}-${poseEvidence?.videoId === selectedVideo.id ? poseEvidence.id : ""}-${temporalReview?.identityRunId ?? ""}`}
+              evidence={
+                temporalReview?.videoId === selectedVideo.id
+                  ? temporalReview
+                  : poseEvidence?.videoId === selectedVideo.id
+                    ? poseEvidence
+                    : null
+              }
+              projectId={project.id}
+              videoId={selectedVideo.id}
+              tracks={tracksQuery.data ?? []}
+              onFrameChange={(nextFrame) => {
+                setFrameIndex(nextFrame);
+                setPreviewFrameIndex(nextFrame);
+              }}
+            />
+            <ReefPoseValidationPanel
+              key={project.id}
+              projectId={project.id}
+              videoId={selectedVideo.id}
+              onFrameChange={(nextFrame) => {
+                setFrameIndex(nextFrame);
+                setPreviewFrameIndex(nextFrame);
+              }}
+            />
+            <TemporalReefPosePanel
+              key={`temporal-${project.id}-${selectedVideo.id}`}
+              projectId={project.id}
+              videoId={selectedVideo.id}
+              onFrameChange={(nextFrame) => {
+                setFrameIndex(nextFrame);
+                setPreviewFrameIndex(nextFrame);
+              }}
+              onReviewed={(identityRunId, animalIdentityId) => {
+                setTemporalReview({
+                  videoId: selectedVideo.id,
+                  identityRunId,
+                  animalIdentityId,
+                  frameIndex,
+                });
+                requestAnimationFrame(() => {
+                  const target = document.querySelector<HTMLElement>(
+                    '[aria-label="Biological movement analysis"]',
+                  );
+                  target?.setAttribute("tabindex", "-1");
+                  target?.focus();
+                  target?.scrollIntoView({ block: "start" });
+                });
+              }}
+            />
+          </>
+        )}
+
       {selectedVideo && (
         <section className="management-card">
           <p className="eyebrow">Pose exchange</p>
@@ -1851,65 +2438,63 @@ export function VideoTrackingWorkspace({
             <div>
               <strong>Import/export safeguards</strong>
               <p className="annotation-helper">
-                Import or export canonical pose data through SLEAP-IO.
+                For transfers made with ReefVision 2.0.0, compare landmark IDs
+                and skeleton edges with the original project. Re-import an
+                intact archive into a separate project if values are missing. A
+                flat file alone may lack the evidence needed to recover them.
+              </p>
+              <p className="annotation-helper">
+                Import or export canonical pose data through neutral formats.
                 ReefVision-exported files must match the target video checksum.
-                External files without ReefVision provenance require explicit
-                confirmation that frame indices correspond to this video.
+                For external text files, confirm that the frame indices match
+                this video. NWB requires the optional interchange codec and a
+                checksum that binds the pose data to its frame mapping.
               </p>
             </div>
             {selectedTrack && selectedTrackPoseSchema && (
               <>
                 <p className="annotation-helper">
-                  Exports use the scientist-reviewed canonical pose state.
-                  Repeated semantic labels receive stable external node names.
-                  SLP is exported natively; NWB, COCO, DeepLabCut, and
-                  Ultralytics downloads are ZIP bundles containing the standard
-                  native artifact plus a ReefVision manifest for exact frame and
-                  identity restoration. The full immutable
-                  association/correction audit history remains in ReefVision.
+                  Exports include verified pose tracks for this video by
+                  default. Include unreviewed tracks for archival transfer when
+                  you need them. The bundle records each source track's review
+                  status. Repeated semantic labels receive stable external node
+                  names. NWB, COCO, DeepLabCut, and Ultralytics downloads are
+                  ZIP bundles containing the standard native artifact plus a
+                  ReefVision manifest for exact frame and identity restoration.
+                  The full immutable association/correction audit history
+                  remains in ReefVision.
                 </p>
-                <div className="workspace-actions">
-                  <a
-                    href={poseInteroperabilityExportUrl(
-                      selectedVideo.id,
-                      "slp",
-                    )}
-                  >
-                    SLEAP SLP
-                  </a>
-                  <a
-                    href={poseInteroperabilityExportUrl(
-                      selectedVideo.id,
-                      "nwb",
-                    )}
-                  >
-                    NWB
-                  </a>
-                  <a
-                    href={poseInteroperabilityExportUrl(
-                      selectedVideo.id,
-                      "coco",
-                    )}
-                  >
-                    COCO pose
-                  </a>
-                  <a
-                    href={poseInteroperabilityExportUrl(
-                      selectedVideo.id,
-                      "dlc_csv",
-                    )}
-                  >
-                    DeepLabCut CSV
-                  </a>
-                  <a
-                    href={poseInteroperabilityExportUrl(
-                      selectedVideo.id,
-                      "ultralytics_pose",
-                    )}
-                  >
-                    Ultralytics pose ZIP
-                  </a>
-                </div>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={includeUnreviewedInPoseExport}
+                    onChange={(event) =>
+                      setIncludeUnreviewedInPoseExport(event.target.checked)
+                    }
+                  />
+                  Include unreviewed tracks in archival export
+                </label>
+                {!hasVerifiedPoseTracks && !includeUnreviewedInPoseExport ? (
+                  <p className="annotation-helper">
+                    No verified pose tracks are available. Review a track or
+                    choose an archival export to include it.
+                  </p>
+                ) : (
+                  <div className="workspace-actions">
+                    {POSE_EXPORT_FORMATS.map(([format, label]) => (
+                      <a
+                        key={format}
+                        href={poseInteroperabilityExportUrl(
+                          selectedVideo.id,
+                          format,
+                          includeUnreviewedInPoseExport,
+                        )}
+                      >
+                        {label}
+                      </a>
+                    ))}
+                  </div>
+                )}
               </>
             )}
             <label>
@@ -1923,7 +2508,6 @@ export function VideoTrackingWorkspace({
                   )
                 }
               >
-                <option value="slp">SLEAP SLP</option>
                 <option value="nwb">NWB</option>
                 <option value="coco">COCO pose JSON</option>
                 <option value="dlc_csv">DeepLabCut CSV</option>
@@ -1934,8 +2518,8 @@ export function VideoTrackingWorkspace({
               Target identity class
               <select
                 aria-label="Pose interoperability target identity class"
-                value={labelClassId}
-                onChange={(event) => setLabelClassId(event.target.value)}
+                value={poseImportClassId}
+                onChange={(event) => setPoseImportClass(event.target.value)}
               >
                 {project.label_classes
                   .filter((labelClass) => labelClass.is_active)
@@ -1949,10 +2533,10 @@ export function VideoTrackingWorkspace({
             <label>
               Pose file
               <input
-                key={selectedVideoId}
+                key={selectedVideo.id}
                 aria-label="Pose interoperability import file"
                 type="file"
-                accept=".slp,.nwb,.json,.csv,.zip,application/zip"
+                accept=".nwb,.json,.csv,.zip,application/zip"
                 onChange={(event) =>
                   setPoseInteropImportFile(event.target.files?.[0] ?? null)
                 }
@@ -1970,16 +2554,16 @@ export function VideoTrackingWorkspace({
               file has no ReefVision provenance
             </label>
             <p className="annotation-helper">
-              Imported instances use the current Identity class selected in the
-              Track editor. External tracked instances keep their grouping;
-              untracked instances are never auto-associated across frames.
+              Choose an identity class and pose file to enable import. External
+              tracked instances keep their grouping. Untracked instances are
+              never auto-associated across frames.
             </p>
             <button
               type="button"
               onClick={() => poseInteropImportMutation.mutate()}
               disabled={
                 !poseInteropImportFile ||
-                !labelClassId ||
+                !poseImportClassId ||
                 poseInteropImportMutation.isPending
               }
             >
@@ -2027,202 +2611,407 @@ export function VideoTrackingWorkspace({
         />
       )}
 
-      <section className="management-card">
+      <section id="pose-edit-tracks" className="management-card">
         <p className="eyebrow">Track editor</p>
         <h3>Identities and keyframes</h3>
+        {selectedVideo && project.label_classes.length > 0 && (
+          <div
+            className="annotation-selection-list"
+            role="group"
+            aria-label="Video track class visibility"
+          >
+            <strong>Class visibility</strong>
+            <p className="annotation-helper">
+              Controls the track picker and source-coordinate preview for this
+              session. Exports include all active tracks.
+            </p>
+            {project.label_classes.map((labelClass) => {
+              const id = labelClass.id;
+              const visible = classIsVisible(id);
+              return (
+                <div key={id} className="annotation-selection-row">
+                  <span>{labelClass.name}</span>
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-label={`${visible ? "Hide" : "Show"} class ${labelClass.name}`}
+                    onClick={() => {
+                      const hidden = soloClassId
+                        ? project.label_classes
+                            .filter((candidate) => candidate.id !== soloClassId)
+                            .map((candidate) => candidate.id)
+                        : hiddenClassIds;
+                      setVisibility({
+                        projectId: project.id,
+                        hidden: visible
+                          ? [...hidden, id]
+                          : hidden.filter((classId) => classId !== id),
+                      });
+                    }}
+                  >
+                    {visible ? "Hide" : "Show"}
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-label={`Solo class ${labelClass.name}`}
+                    aria-pressed={soloClassId === id}
+                    onClick={() =>
+                      setVisibility({
+                        projectId: project.id,
+                        hidden: sessionVisibility?.hidden,
+                        solo: soloClassId === id ? undefined : id,
+                      })
+                    }
+                  >
+                    Solo
+                  </button>
+                </div>
+              );
+            })}
+            {sessionVisibility && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setVisibility(null)}
+              >
+                Reset class visibility
+              </button>
+            )}
+          </div>
+        )}
         <label>
           Existing track
           <select
             value={selectedTrackId}
+            disabled={trackDraft.dirty || saveTrackMutation.isPending}
             onChange={(event) => setSelectedTrackId(event.target.value)}
           >
             <option value="">New track</option>
-            {(tracksQuery.data ?? []).map((track) => (
+            {selectedTrackHidden && (
+              <option value={selectedTrackId}>Selected track is hidden</option>
+            )}
+            {visibleTracks.map((track) => (
               <option key={track.id} value={track.id}>
-                Track {track.track_number} — {track.status}
+                Track {track.track_number} —{" "}
+                {project.label_classes.find(
+                  (item) => item.id === track.label_class_id,
+                )?.name ?? "Class unavailable"}{" "}
+                — {track.status}
               </option>
             ))}
           </select>
         </label>
-        <label>
-          Identity class
-          <select
-            value={labelClassId}
-            onChange={(event) => setLabelClassId(event.target.value)}
-          >
-            {project.label_classes.map((labelClass) => (
-              <option key={labelClass.id} value={labelClass.id}>
-                {labelClass.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Interpolation
-          <select
-            value={interpolation}
-            onChange={(event) =>
-              setInterpolation(
-                event.target.value === "hold" ? "hold" : "linear",
-              )
-            }
-          >
-            <option value="linear">Linear</option>
-            <option value="hold">Hold previous box</option>
-          </select>
-        </label>
-        <label>
-          Status
-          <select
-            value={trackStatus}
-            onChange={(event) => setTrackStatus(event.target.value)}
-          >
-            <option value="verified">Verified</option>
-            <option value="draft">Draft</option>
-            <option value="machine_generated">Machine generated</option>
-            <option value="imported_review_required">
-              Imported — review required
-            </option>
-          </select>
-        </label>
-        <button
-          type="button"
-          className="secondary"
-          disabled={!selectedVideo}
-          onClick={() =>
-            setKeyframes((current) =>
-              sortedKeyframes([
-                ...current.filter((item) => item.frame !== frameIndex),
-                {
-                  frame: frameIndex,
-                  bbox: [10, 10, 50, 30],
-                  confidence: null,
-                },
-              ]),
-            )
-          }
-        >
-          Add keyframe at frame {frameIndex}
-        </button>
-        <div style={{ overflowX: "auto" }}>
-          <table>
-            <thead>
-              <tr>
-                <th>Frame</th>
-                <th>X</th>
-                <th>Y</th>
-                <th>Width</th>
-                <th>Height</th>
-                <th>Mask polygons (source-pixel JSON)</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {keyframes.map((keyframe, index) => (
-                <tr key={`${keyframe.frame}-${index}`}>
-                  {[
-                    ["frame", keyframe.frame],
-                    ["x", keyframe.bbox[0]],
-                    ["y", keyframe.bbox[1]],
-                    ["width", keyframe.bbox[2]],
-                    ["height", keyframe.bbox[3]],
-                  ].map(([field, value]) => (
-                    <td key={field}>
-                      <input
-                        type="number"
-                        min={0}
-                        value={value}
-                        onChange={(event) =>
-                          updateKeyframe(
-                            index,
-                            field as "frame" | "x" | "y" | "width" | "height",
-                            Number(event.target.value),
-                          )
-                        }
-                        style={{ width: 76 }}
-                      />
-                    </td>
-                  ))}
-                  <td>
-                    <textarea
-                      key={`${selectedTrackId}:${keyframe.frame}:${JSON.stringify(keyframe.mask_polygons ?? null)}`}
-                      aria-label={`Mask polygons for frame ${keyframe.frame}`}
-                      defaultValue={JSON.stringify(
-                        keyframe.mask_polygons ?? [],
-                      )}
-                      onBlur={(event) =>
-                        updateKeyframeMaskPolygons(index, event.target.value)
-                      }
-                      rows={3}
-                      style={{ minWidth: 240 }}
-                    />
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      className="danger-ghost"
-                      onClick={() =>
-                        setKeyframes((current) =>
-                          current.filter(
-                            (_item, itemIndex) => itemIndex !== index,
-                          ),
-                        )
-                      }
-                    >
-                      Remove
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {maskEditError && (
-          <p role="alert" className="annotation-helper">
-            {maskEditError}
+        {selectedTrackHidden && (
+          <p role="status">
+            Show the selected track’s class to continue editing it.
           </p>
         )}
         <div className="annotation-editor-inline-actions">
           <button
             type="button"
+            className="secondary"
             disabled={
-              saveTrackMutation.isPending ||
-              keyframes.length === 0 ||
-              maskEditError !== null
-            }
-            onClick={() => saveTrackMutation.mutate()}
-          >
-            {saveTrackMutation.isPending ? "Saving..." : "Save track"}
-          </button>
-          <button
-            type="button"
-            className="danger-ghost"
-            disabled={!selectedTrackId || deleteTrackMutation.isPending}
-            onClick={() => deleteTrackMutation.mutate()}
-          >
-            Delete track
-          </button>
-          <button
-            type="button"
-            className="danger-ghost"
-            disabled={
-              !selectedVideoId ||
-              deleteMachineTracksMutation.isPending ||
-              !(tracksQuery.data ?? []).some((track) => track.source_job_id)
+              !editableTrack ||
+              !trackDraft.canUndo ||
+              saveTrackMutation.isPending
             }
             onClick={() => {
-              if (
-                window.confirm(
-                  "Remove all machine-generated tracks for this video? Manual tracks are preserved.",
-                )
-              ) {
-                deleteMachineTracksMutation.mutate();
-              }
+              trackDraft.undo();
+              setMaskEditError(null);
+              setDraftFormReset((current) => current + 1);
             }}
           >
-            Remove machine tracks
+            Undo
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            disabled={
+              !editableTrack ||
+              !trackDraft.canRedo ||
+              saveTrackMutation.isPending
+            }
+            onClick={() => {
+              trackDraft.redo();
+              setMaskEditError(null);
+              setDraftFormReset((current) => current + 1);
+            }}
+          >
+            Redo
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            disabled={
+              saveTrackMutation.isPending ||
+              (!trackDraft.dirty &&
+                !trackDraft.canRedo &&
+                !maskEditError &&
+                !saveTrackMutation.isError)
+            }
+            onClick={() => {
+              trackDraft.reset();
+              setMaskEditError(null);
+              setDraftFormReset((current) => current + 1);
+              saveTrackMutation.reset();
+              void tracksQuery.refetch();
+            }}
+          >
+            Cancel track edits
           </button>
         </div>
+        {trackSelectionChanged && (
+          <p className="annotation-helper">
+            A newer track revision is available. Cancel track edits to load it.
+          </p>
+        )}
+        {saveTrackMutation.error && (
+          <p role="alert" className="form-error">
+            {saveTrackMutation.error.message}
+          </p>
+        )}
+        <fieldset
+          disabled={!editableTrack || saveTrackMutation.isPending}
+          style={{ minWidth: 0 }}
+        >
+          <legend>Track details</legend>
+          <label>
+            Identity class
+            <select
+              value={labelClassId}
+              onChange={(event) => {
+                const value = event.target.value;
+                trackDraft.change((current) =>
+                  current.labelClassId === value
+                    ? current
+                    : { ...current, labelClassId: value },
+                );
+              }}
+            >
+              {project.label_classes
+                .filter(
+                  (labelClass) =>
+                    labelClass.is_active ||
+                    labelClass.id === selectedTrack?.label_class_id,
+                )
+                .map((labelClass) => (
+                  <option key={labelClass.id} value={labelClass.id}>
+                    {labelClass.name}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <label>
+            Interpolation
+            <select
+              value={interpolation}
+              onChange={(event) => {
+                const value = event.target.value === "hold" ? "hold" : "linear";
+                trackDraft.change((current) =>
+                  current.interpolation === value
+                    ? current
+                    : { ...current, interpolation: value },
+                );
+              }}
+            >
+              <option value="linear">Linear</option>
+              <option value="hold">Hold previous box</option>
+            </select>
+          </label>
+          <label>
+            Status
+            <select
+              value={trackStatus}
+              onChange={(event) => {
+                const value = event.target.value;
+                trackDraft.change((current) =>
+                  current.status === value
+                    ? current
+                    : { ...current, status: value },
+                );
+              }}
+            >
+              <option value="verified">Verified</option>
+              <option value="draft">Draft</option>
+              <option value="machine_generated">Machine generated</option>
+              <option value="imported_review_required">
+                Imported — review required
+              </option>
+            </select>
+          </label>
+          <button
+            type="button"
+            className="secondary"
+            disabled={
+              !selectedVideo ||
+              keyframes.some((item) => item.frame === frameIndex)
+            }
+            onClick={() => {
+              if (!selectedVideo) return;
+              const x = Math.min(10, selectedVideo.width_px - 1);
+              const y = Math.min(10, selectedVideo.height_px - 1);
+              trackDraft.change((current) => ({
+                ...current,
+                keyframes: sortedKeyframes([
+                  ...current.keyframes,
+                  {
+                    frame: frameIndex,
+                    bbox: [
+                      x,
+                      y,
+                      Math.min(50, selectedVideo.width_px - x),
+                      Math.min(30, selectedVideo.height_px - y),
+                    ],
+                    confidence: null,
+                  },
+                ]),
+              }));
+            }}
+          >
+            Add keyframe at frame {frameIndex}
+          </button>
+          <div style={{ overflowX: "auto" }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Frame</th>
+                  <th>X</th>
+                  <th>Y</th>
+                  <th>Width</th>
+                  <th>Height</th>
+                  <th>Mask polygons (source-pixel JSON)</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {keyframes.map((keyframe, index) => (
+                  <tr key={`${keyframe.frame}-${index}`}>
+                    {[
+                      ["frame", keyframe.frame],
+                      ["x", keyframe.bbox[0]],
+                      ["y", keyframe.bbox[1]],
+                      ["width", keyframe.bbox[2]],
+                      ["height", keyframe.bbox[3]],
+                    ].map(([field, value]) => (
+                      <td key={field}>
+                        <input
+                          type="number"
+                          min={0}
+                          aria-label={`${field} for keyframe ${keyframe.frame}`}
+                          value={value}
+                          onChange={(event) =>
+                            updateKeyframe(
+                              index,
+                              field as "frame" | "x" | "y" | "width" | "height",
+                              Number(event.target.value),
+                            )
+                          }
+                          style={{ width: 76 }}
+                        />
+                      </td>
+                    ))}
+                    <td>
+                      <textarea
+                        key={`${selectedTrackId}:${draftFormReset}:${keyframe.frame}:${JSON.stringify(keyframe.mask_polygons ?? null)}`}
+                        aria-label={`Mask polygons for frame ${keyframe.frame}`}
+                        defaultValue={JSON.stringify(
+                          keyframe.mask_polygons ?? [],
+                        )}
+                        onBlur={(event) =>
+                          updateKeyframeMaskPolygons(index, event.target.value)
+                        }
+                        rows={3}
+                        style={{ minWidth: 240 }}
+                      />
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        className="danger-ghost"
+                        onClick={() =>
+                          trackDraft.change((current) => ({
+                            ...current,
+                            keyframes: current.keyframes.filter(
+                              (_item, itemIndex) => itemIndex !== index,
+                            ),
+                          }))
+                        }
+                      >
+                        Remove
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {maskEditError && (
+            <p role="alert" className="annotation-helper">
+              {maskEditError}
+            </p>
+          )}
+          <div className="annotation-editor-inline-actions">
+            <button
+              type="button"
+              disabled={
+                saveTrackMutation.isPending ||
+                (!trackDraft.dirty && !!selectedTrack) ||
+                keyframes.length === 0 ||
+                maskEditError !== null
+              }
+              onClick={() =>
+                saveTrackMutation.mutate({
+                  context: draftContext,
+                  videoId: selectedVideoId,
+                })
+              }
+            >
+              {saveTrackMutation.isPending ? "Saving..." : "Save track"}
+            </button>
+            <button
+              type="button"
+              className="danger-ghost"
+              disabled={
+                !selectedTrackId ||
+                trackDraft.dirty ||
+                deleteTrackMutation.isPending
+              }
+              onClick={() => deleteTrackMutation.mutate()}
+            >
+              Delete track
+            </button>
+            <button
+              type="button"
+              className="danger-ghost"
+              disabled={
+                !selectedVideoId ||
+                trackDraft.dirty ||
+                deleteMachineTracksMutation.isPending ||
+                !(tracksQuery.data ?? []).some((track) => track.source_job_id)
+              }
+              onClick={async () => {
+                if (!selectedVideoId) return;
+                const accepted = await confirm({
+                  title: "Remove machine tracks?",
+                  message:
+                    "Remove all machine-generated tracks for this video? Manual tracks are preserved.",
+                  confirmLabel: "Remove machine tracks",
+                  destructive: true,
+                });
+                if (accepted && draftContextRef.current === draftContext) {
+                  deleteMachineTracksMutation.mutate({
+                    videoId: selectedVideoId,
+                    context: draftContext,
+                    selectedIsMachine: !!selectedTrack?.source_job_id,
+                  });
+                }
+              }}
+            >
+              Remove machine tracks
+            </button>
+          </div>
+        </fieldset>
       </section>
 
       <section className="management-card">
@@ -2249,6 +3038,7 @@ export function VideoTrackingWorkspace({
         <label>
           {trackingMode === "hybrid" ? "Detection model" : "Tracking model"}
           <select
+            ref={trackingModelSelect}
             value={trackingModelId}
             onChange={(event) => setTrackingModelId(event.target.value)}
           >
@@ -2262,6 +3052,7 @@ export function VideoTrackingWorkspace({
             ))}
           </select>
         </label>
+        {handoffMessage && <p role="status">{handoffMessage}</p>}
         {trackingMode === "hybrid" && (
           <>
             <label>
@@ -2319,6 +3110,36 @@ export function VideoTrackingWorkspace({
                   Checkpoint landmarks: {poseExpectedLandmarkCount} ·
                   configured: {poseConfiguredLandmarkCount}
                 </p>
+              )}
+              {selectedModelPoseSchema?.schema_version ===
+                "pose-landmarks-0001" &&
+                selectedTrackingModel?.provider_name === "reefpose" && (
+                  <p className="annotation-helper">
+                    Legacy label groups may lack landmark IDs and skeleton
+                    edges. Check the original model in Model Hub. Saving a
+                    compatible imported model schema restores verified anatomy
+                    for future tracks and leaves earlier tracks unchanged.
+                  </p>
+                )}
+              {!selectedModelPoseSchema && checkpointGroups.length > 0 && (
+                <>
+                  <p>
+                    Checkpoint landmark order ·{" "}
+                    {(
+                      selectedTrackingModel?.metadata_json
+                        .pose_landmark_labels as string[]
+                    ).join(" → ")}
+                  </p>
+                  <button
+                    onClick={() =>
+                      setPoseLandmarkGroups(
+                        checkpointGroups.map((g) => ({ ...g })),
+                      )
+                    }
+                  >
+                    Use checkpoint landmark order
+                  </button>
+                </>
               )}
               {poseLandmarkGroups.map((group, index) => (
                 <div
@@ -2425,16 +3246,20 @@ export function VideoTrackingWorkspace({
             type="button"
             className="danger-ghost"
             disabled={!trackingModelId || deleteModelMutation.isPending}
-            onClick={() => {
+            onClick={async () => {
+              if (!trackingModelId) return;
               const model = (modelsQuery.data ?? []).find(
                 (item) => item.id === trackingModelId,
               );
               if (
-                window.confirm(
-                  `Remove model "${model?.display_name ?? trackingModelId}" from this project?`,
-                )
+                await confirm({
+                  title: "Remove tracking model?",
+                  message: `Remove model "${model?.display_name ?? trackingModelId}" from this project?`,
+                  confirmLabel: "Remove model",
+                  destructive: true,
+                })
               ) {
-                deleteModelMutation.mutate();
+                deleteModelMutation.mutate(trackingModelId);
               }
             }}
           >
@@ -2460,11 +3285,12 @@ export function VideoTrackingWorkspace({
         {sleapTrackingSelected ? (
           <div className="workspace-guide compact">
             <div>
-              <strong>SLEAP-NN animal-instance tracking</strong>
+              <strong>Historical SLEAP-NN model unavailable</strong>
               <p className="annotation-helper">
-                {linkDetections
-                  ? "ReefVision uses SLEAP-NN fixed-window OKS/Hungarian tracking for animal instances. ByteTrack, BoT-SORT, and detector IoU do not apply to this provider."
-                  : "Animal-instance linking is disabled. Each SLEAP-NN instance is retained independently for review."}
+                Active SLEAP-NN execution is retired pending an authoritative
+                license resolution. ReefVision keeps this registration and its
+                provenance readable; use native ReefPose or an audited neutral
+                export for new work.
               </p>
             </div>
           </div>
@@ -2537,6 +3363,7 @@ export function VideoTrackingWorkspace({
             !selectedVideoId ||
             !trackingModelId ||
             trackingMutation.isPending ||
+            sleapTrackingSelected ||
             (trackingMode === "hybrid" &&
               (!segmentationTrackingModelId ||
                 selectedTrackingModel?.provider_name !== "ultralytics" ||
@@ -2547,17 +3374,17 @@ export function VideoTrackingWorkspace({
         >
           {trackingMutation.isPending
             ? "Queuing..."
-            : linkDetections
-              ? sleapTrackingSelected
-                ? "Run SLEAP-NN pose + instance tracking"
-                : trackingMode === "hybrid"
+            : sleapTrackingSelected
+              ? "SLEAP-NN execution unavailable"
+              : linkDetections
+                ? trackingMode === "hybrid"
                   ? `Run hybrid + ${trackerLabel(trackerName)}`
                   : poseTrackingSelected
                     ? `Run pose + ${trackerLabel(trackerName)}`
                     : `Run ${trackerLabel(trackerName)}`
-              : poseTrackingSelected
-                ? "Run pose inference"
-                : "Run instance detection"}
+                : poseTrackingSelected
+                  ? "Run pose inference"
+                  : "Run instance detection"}
         </button>
         <label className="annotation-selection-row">
           <input
@@ -2714,7 +3541,19 @@ export function VideoTrackingWorkspace({
         )}
       </section>
 
+      {selectedVideo && (
+        <EnvironmentalSubjectInspector
+          projectId={project.id}
+          subject={{
+            video_id: selectedVideo.id,
+            frame_index: frameIndex,
+            track_id: selectedTrackId || null,
+          }}
+        />
+      )}
+
       <GeographicMovementAnalyticsPanel
+        projectId={project.id}
         state={geographicMovementAnalyticsState}
         onReload={reloadGeographicMovementAnalytics}
         activeFrameIndex={frameIndex}
@@ -2853,9 +3692,15 @@ export function VideoTrackingWorkspace({
         {benchmarkMutation.data && (
           <>
             <p className="annotation-helper">
-              Winner: <strong>{benchmarkMutation.data.winner}</strong>. Ranking
-              uses MOTA, then recall, precision, identity/fragmentation errors,
-              and center error as deterministic tie-breakers.
+              {benchmarkMutation.data.winner ? (
+                <>
+                  <strong>{benchmarkMutation.data.winner}</strong> ranked first.
+                </>
+              ) : (
+                <strong>Multiple runs tied for first place.</strong>
+              )}{" "}
+              Runs are ranked by MOTA, recall, precision, identity switches,
+              fragmentations, then center error. Equal scores share a rank.
             </p>
             <div style={{ overflowX: "auto" }}>
               <table>
@@ -2921,7 +3766,19 @@ export function VideoTrackingWorkspace({
         )}
       </section>
 
-      {error instanceof Error && <p className="form-error">{error.message}</p>}
+      {entryIntent === "pose" && (
+        <div id="pose-anatomy">
+          <AnatomySkeletonDesigner
+            projectId={project.id}
+            onSchemaSelected={setSelectedAnatomySchema}
+          />
+        </div>
+      )}
+      {error instanceof Error && (
+        <p className="form-error" role="alert">
+          {error.message}
+        </p>
+      )}
     </div>
   );
 }

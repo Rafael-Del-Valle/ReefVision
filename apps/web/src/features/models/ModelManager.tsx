@@ -3,43 +3,64 @@ import { FormEvent, useEffect, useMemo, useState } from "react";
 
 import {
   ApiRequestError,
+  approveModelCheckpoint,
+  createPoseEvaluation,
   deleteModel,
   getModelProviderPreflight,
   getModelHubBootstrap,
   getProjectModelCatalog,
+  getPoseEvaluations,
   getRuntimeProviderStatuses,
   getUltralyticsTrainingRegistrySummary,
   type ModelCatalogEntry,
   type ModelCatalogResponse,
   type ModelProvider,
+  type PoseEvaluationRun,
+  poseEvaluationExportUrl,
   registerModel,
-  registerProviderModel,
   type ModelRegistration,
   type ProviderDependencyStatus,
   type Project,
   type RuntimeProviderStatus,
   type UltralyticsTrainingRegistrySummarySnapshot,
 } from "../../api/client";
-
-const optionalModelProviders = [
-  { id: "grounding_dino", label: "Grounding DINO", extension: ".zip" },
-  { id: "sam2", label: "SAM2", extension: ".zip" },
-  { id: "smolvlm", label: "SmolVLM", extension: ".zip" },
-  { id: "scale_label_ocr", label: "Scale label OCR", extension: ".zip" },
-  {
-    id: "video_depth_anything",
-    label: "Metric Video Depth Anything",
-    extension: ".pth",
-  },
-];
+import {
+  getPoseTrainingDatasets,
+  type PoseTrainingDataset,
+} from "../video/poseActiveLearningApi";
+import { PoseEvaluationComparisonPanel } from "./PoseEvaluationComparisonPanel";
+import { ReviewedModelRuntime } from "./ReviewedModelRuntime";
+import { ReefPoseExchange } from "../pose/ReefPoseExchange";
+import { ReefPoseValidationPanel } from "../video/ReefPoseValidationPanel";
+import { StaticComparisonPanel } from "../video/StaticComparisonPanel";
 
 function ModelRow({
   model,
   onDelete,
+  onUsePoseModel,
+  poseDatasets,
+  poseEvaluations,
+  evaluationPending,
+  evaluationError,
+  onEvaluate,
 }: {
   model: ModelRegistration;
   onDelete: (modelId: string) => void;
+  onUsePoseModel?: (modelId: string) => void;
+  poseDatasets: PoseTrainingDataset[];
+  poseEvaluations: PoseEvaluationRun[];
+  evaluationPending: boolean;
+  evaluationError: Error | null;
+  onEvaluate: (modelId: string, datasetId: string) => void;
 }) {
+  const [evaluationDatasetId, setEvaluationDatasetId] = useState("");
+  const [reviewTrust, setReviewTrust] = useState(false);
+  const [reviewedSha, setReviewedSha] = useState<string | null>(null);
+  const approval = useMutation({
+    mutationFn: () =>
+      approveModelCheckpoint(model.project_id, model.id, model.sha256),
+  });
+
   const labelEntries = useMemo(() => {
     const labels = Array.isArray(model.class_map_json.labels)
       ? (model.class_map_json.labels as string[])
@@ -54,6 +75,44 @@ function ModelRow({
       mapped: mapping[label] ?? null,
     }));
   }, [model.class_map_json]);
+  const rawPoseSchema = model.metadata_json.pose_landmark_schema;
+  const poseSchema =
+    rawPoseSchema &&
+    !Array.isArray(rawPoseSchema) &&
+    typeof rawPoseSchema === "object"
+      ? (rawPoseSchema as Record<string, unknown>)
+      : null;
+  const reefpose = model.provider_name === "reefpose" && model.task === "pose";
+  const compatibleEvaluationDatasets = useMemo(() => {
+    if (!reefpose) return [];
+    const metadata = model.metadata_json;
+    const forbiddenIds = new Set(
+      [
+        metadata.source_pose_training_dataset_id,
+        metadata.source_pose_validation_dataset_id,
+      ].filter((value): value is string => typeof value === "string"),
+    );
+    const forbiddenHashes = new Set(
+      [
+        metadata.source_pose_training_dataset_manifest_sha256,
+        metadata.source_pose_validation_dataset_manifest_sha256,
+      ].filter((value): value is string => typeof value === "string"),
+    );
+    return poseDatasets.filter(
+      (dataset) =>
+        dataset.status === "complete" &&
+        dataset.pose_schema_id === metadata.source_pose_schema_id &&
+        dataset.pose_schema_revision === metadata.source_pose_schema_revision &&
+        dataset.pose_schema_content_hash ===
+          metadata.source_pose_schema_content_hash &&
+        !forbiddenIds.has(dataset.id) &&
+        !forbiddenHashes.has(dataset.manifest_sha256),
+    );
+  }, [model.metadata_json, poseDatasets, reefpose]);
+  const modelEvaluations = useMemo(
+    () => poseEvaluations.filter((item) => item.model_id === model.id),
+    [model.id, poseEvaluations],
+  );
 
   return (
     <article className="image-card">
@@ -76,6 +135,58 @@ function ModelRow({
         </small>
         <small>Project: {model.project_id}</small>
         <small>Registered: {new Date(model.created_at).toLocaleString()}</small>
+        {model.provider_name !== "reefpose" &&
+          /\.(pt|pth|zip)$/i.test(model.source_filename) && (
+            <div>
+              <button
+                type="button"
+                className="secondary"
+                aria-expanded={reviewTrust}
+                onClick={() => {
+                  setReviewTrust(!reviewTrust);
+                  setReviewedSha(null);
+                }}
+              >
+                Review checkpoint trust
+              </button>
+              {reviewTrust && (
+                <div>
+                  <p>
+                    Approval is local to this device. A legacy checkpoint can
+                    execute code when loaded.
+                  </p>
+                  <code>SHA-256: {model.sha256}</code>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={reviewedSha === model.sha256}
+                      onChange={(event) =>
+                        setReviewedSha(
+                          event.target.checked ? model.sha256 : null,
+                        )
+                      }
+                    />
+                    I trust the source of {model.source_filename}.
+                  </label>
+                  <button
+                    type="button"
+                    disabled={
+                      approval.isPending || reviewedSha !== model.sha256
+                    }
+                    onClick={() => approval.mutate()}
+                  >
+                    Approve checkpoint on this device
+                  </button>
+                  {approval.isSuccess && (
+                    <p role="status">Checkpoint approved on this device.</p>
+                  )}
+                  {approval.error && (
+                    <p role="alert">{approval.error.message}</p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         {labelEntries.length > 0 && (
           <div className="annotation-selection-list">
             {labelEntries.map((entry) => (
@@ -87,7 +198,225 @@ function ModelRow({
           </div>
         )}
         {model.notes && <p>{model.notes}</p>}
+        {model.task === "pose_temporal" && (
+          <details>
+            <summary>Temporal ReefPose checkpoint provenance</summary>
+            <dl className="training-provenance-list">
+              <div>
+                <dt>Frame checkpoint SHA-256</dt>
+                <dd>
+                  <code>
+                    {String(
+                      model.metadata_json.frame_model_sha256 ?? "Unavailable",
+                    )}
+                  </code>
+                </dd>
+              </div>
+              <div>
+                <dt>Anatomy SHA-256</dt>
+                <dd>
+                  <code>
+                    {String(model.metadata_json.schema_hash ?? "Unavailable")}
+                  </code>
+                </dd>
+              </div>
+              <div>
+                <dt>Temporal context</dt>
+                <dd>
+                  {String(model.metadata_json.context_mode ?? "Unavailable")} ·{" "}
+                  {String(model.metadata_json.window_length ?? "Unavailable")}{" "}
+                  frames
+                </dd>
+              </div>
+            </dl>
+            <p>
+              Use Native temporal ReefPose in Video &amp; tracking to run this
+              checkpoint with compatible frame-model observations.
+            </p>
+            <pre className="json-block">
+              {JSON.stringify(model.metadata_json, null, 2)}
+            </pre>
+          </details>
+        )}
+        {reefpose && <ReefPoseExchange model={model} />}
+        {reefpose && poseSchema && (
+          <details>
+            <summary>ReefPose anatomy and provenance</summary>
+            <p>
+              <strong>
+                {String(poseSchema.schema_name ?? poseSchema.schema_id)} ·
+                revision {String(poseSchema.schema_revision)}
+              </strong>
+            </p>
+            <p>{String(poseSchema.keypoint_count)} anatomical keypoints</p>
+            <dl className="training-provenance-list">
+              <div>
+                <dt>Architecture</dt>
+                <dd>
+                  {String(
+                    model.metadata_json.source_architecture ?? "reefpose-s",
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Schema integrity</dt>
+                <dd>{String(poseSchema.content_hash ?? "Unavailable")}</dd>
+              </div>
+              <div>
+                <dt>Training run</dt>
+                <dd>
+                  {String(
+                    model.metadata_json.source_training_run_id ?? "Unavailable",
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Frozen pose dataset</dt>
+                <dd>
+                  {String(
+                    model.metadata_json.source_pose_training_dataset_id ??
+                      "Unavailable",
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Dataset integrity</dt>
+                <dd>
+                  {String(
+                    model.metadata_json
+                      .source_pose_training_dataset_manifest_sha256 ??
+                      "Unavailable",
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Checkpoint integrity</dt>
+                <dd>
+                  {String(
+                    model.metadata_json.source_checkpoint_sha256 ??
+                      model.sha256,
+                  )}{" "}
+                  · {model.file_size_bytes} bytes
+                </dd>
+              </div>
+            </dl>
+            <p>Training configuration</p>
+            <pre className="json-block">
+              {JSON.stringify(
+                model.metadata_json.source_training_config ?? {},
+                null,
+                2,
+              )}
+            </pre>
+            <p>Available metrics</p>
+            <pre className="json-block">
+              {JSON.stringify(
+                model.metadata_json.source_metrics ?? {},
+                null,
+                2,
+              )}
+            </pre>
+          </details>
+        )}
+        {reefpose && (
+          <details>
+            <summary>Scientific held-out evaluation</summary>
+            <p className="annotation-helper">
+              Compare this checkpoint with a distinct immutable,
+              scientist-verified dataset. Synthetic runs are engineering
+              evidence, not biological validation.
+            </p>
+            <label>
+              Held-out evaluation dataset
+              <select
+                value={evaluationDatasetId}
+                onChange={(event) => setEvaluationDatasetId(event.target.value)}
+              >
+                <option value="">Select a compatible dataset</option>
+                {compatibleEvaluationDatasets.map((dataset) => (
+                  <option key={dataset.id} value={dataset.id}>
+                    {dataset.name} · {dataset.item_count} verified poses
+                  </option>
+                ))}
+              </select>
+            </label>
+            {poseDatasets.length > 0 &&
+              compatibleEvaluationDatasets.length === 0 && (
+                <p className="form-error">
+                  No unused dataset has this exact anatomy schema revision and
+                  integrity hash.
+                </p>
+              )}
+            <div className="image-card-actions">
+              <button
+                type="button"
+                onClick={() => onEvaluate(model.id, evaluationDatasetId)}
+                disabled={!evaluationDatasetId || evaluationPending}
+              >
+                {evaluationPending ? "Evaluating…" : "Evaluate ReefPose"}
+              </button>
+            </div>
+            {evaluationError && (
+              <p className="form-error">{evaluationError.message}</p>
+            )}
+            {modelEvaluations.map((run) => {
+              const pck =
+                run.metrics_json.pck &&
+                typeof run.metrics_json.pck === "object" &&
+                !Array.isArray(run.metrics_json.pck)
+                  ? (run.metrics_json.pck as Record<string, number>)
+                  : {};
+              const nme = run.metrics_json.nme;
+              const meanError = run.metrics_json.mean_euclidean_error;
+              const coverage = run.metrics_json.localization_coverage;
+              return (
+                <article key={run.id} className="annotation-selection-row">
+                  <strong>
+                    {new Date(run.created_at).toLocaleString()} · {run.status}
+                  </strong>
+                  <span>
+                    {Object.entries(pck)
+                      .map(
+                        ([threshold, value]) =>
+                          `PCK@${threshold}: ${Number(value).toFixed(3)}`,
+                      )
+                      .join(" · ")}
+                  </span>
+                  <span>
+                    NME: {typeof nme === "number" ? nme.toFixed(3) : "N/A"} ·
+                    mean error:{" "}
+                    {typeof meanError === "number"
+                      ? meanError.toFixed(2)
+                      : "N/A"}{" "}
+                    px · coverage:{" "}
+                    {typeof coverage === "number" ? coverage.toFixed(3) : "N/A"}
+                  </span>
+                  <span>
+                    {run.inference_latency_ms.toFixed(2)} ms/image ·{" "}
+                    {run.images_per_second.toFixed(1)} images/s
+                  </span>
+                  {run.warnings_json.map((warning) => (
+                    <small key={warning}>{warning}</small>
+                  ))}
+                  <span>
+                    <a href={poseEvaluationExportUrl(run.id, "json")}>
+                      Export JSON
+                    </a>{" "}
+                    <a href={poseEvaluationExportUrl(run.id, "csv")}>
+                      Export CSV
+                    </a>
+                  </span>
+                </article>
+              );
+            })}
+          </details>
+        )}
         <div className="image-card-actions">
+          {model.task === "pose" && onUsePoseModel && (
+            <button type="button" onClick={() => onUsePoseModel(model.id)}>
+              Use in Pose Tracking
+            </button>
+          )}
           <button
             type="button"
             className="danger-ghost"
@@ -147,10 +476,10 @@ function CatalogModelCard({
           <small>Configuration: {model.architecture_reference}</small>
         )}
         {registered && model.installed_path && (
-          <small>Location: {model.installed_path}</small>
+          <small>Checkpoint file present: {model.installed_path}</small>
         )}
-        {registered && model.installed_checksum && (
-          <small>Checksum: {model.installed_checksum}</small>
+        {registered && model.expected_checksum && (
+          <small>Expected checksum: {model.expected_checksum}</small>
         )}
         <p>{model.display_summary}</p>
         {architecture ? (
@@ -160,7 +489,9 @@ function CatalogModelCard({
           </p>
         ) : !registered ? (
           <p className="annotation-helper">
-            Model required — register a compatible model to use this feature.
+            {onRegister
+              ? "Model required. Register a compatible model to use this feature."
+              : "See Advanced diagnostics & provider setup for local model requirements."}
           </p>
         ) : (
           <p>
@@ -230,29 +561,155 @@ function loadCachedCatalog(projectId: string): ModelCatalogResponse | null {
   }
 }
 
+function RegistrationInspection({
+  model,
+  project,
+  onRuntime,
+  onPredictions,
+}: {
+  model: ModelRegistration;
+  project: Project;
+  onRuntime: () => void;
+  onPredictions?: (id: string) => void;
+}) {
+  const labels = Array.isArray(model.class_map_json.labels)
+    ? model.class_map_json.labels.filter(
+        (label): label is string => typeof label === "string",
+      )
+    : [];
+  const mapping = (model.class_map_json.mapping ?? {}) as Record<
+    string,
+    string | null
+  >;
+  const size = model.input_size_json?.imgsz;
+  const inputShape =
+    typeof size === "number"
+      ? size + " px"
+      : Array.isArray(size) && size.every((n) => typeof n === "number")
+        ? size.join(" × ") + " px"
+        : null;
+  return (
+    <section
+      aria-label="Registered checkpoint inspection"
+      className="system-card"
+    >
+      <h4>Checkpoint registered · {model.display_name}</h4>
+      <dl className="metric-list">
+        <div>
+          <dt>Inspected task</dt>
+          <dd>
+            {model.task} · {model.provider_name} {model.provider_version}
+          </dd>
+        </div>
+        <div>
+          <dt>Checkpoint SHA-256</dt>
+          <dd>
+            <code>{model.sha256}</code>
+          </dd>
+        </div>
+        <div>
+          <dt>Declared input dimensions</dt>
+          <dd>{inputShape ?? "Not declared by the checkpoint"}</dd>
+        </div>
+      </dl>
+      {labels.length > 0 ? (
+        <table>
+          <caption>Inspected class mapping</caption>
+          <thead>
+            <tr>
+              <th>Model label</th>
+              <th>Project class</th>
+            </tr>
+          </thead>
+          <tbody>
+            {labels.map((label) => {
+              const id = mapping[label];
+              const match = project.label_classes.find(
+                (item) => item.id === id,
+              );
+              return (
+                <tr key={label}>
+                  <td>{label}</td>
+                  <td>
+                    {match
+                      ? match.name + " · class " + match.class_index
+                      : id || "No active project class"}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      ) : (
+        <p>The provider reported no class labels for this registration.</p>
+      )}
+      <p>
+        Check the mapping before using this model. Preview and confirm a runtime
+        configuration to save its inference device and thresholds.
+      </p>
+      <div className="button-row">
+        <button type="button" onClick={onRuntime}>
+          Review runtime and device
+        </button>
+        {onPredictions && ["detect", "segment"].includes(model.task) && (
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => onPredictions(model.id)}
+          >
+            Choose images and inference settings
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export function ModelManager({
   project,
+  guidedRegistration,
   onSelectCatalogModel,
   onTrainPoseArchitecture,
   onTrainClassificationArchitecture,
+  onUsePoseModel,
+  onOpenPredictionWorkspace,
+  onOpenComparisonImage,
 }: {
   project: Project;
+  guidedRegistration?: "detect" | "segment";
   onSelectCatalogModel?: (catalogId: string) => void;
   onTrainPoseArchitecture?: (architecture: string) => void;
   onTrainClassificationArchitecture?: (architecture: string) => void;
+  onUsePoseModel?: (modelId: string) => void;
+  onOpenComparisonImage?: (imageId: string) => void;
+  onOpenPredictionWorkspace?: (modelId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const [file, setFile] = useState<File | null>(null);
-  const [providerFile, setProviderFile] = useState<File | null>(null);
-  const [optionalProviderId, setOptionalProviderId] =
-    useState("grounding_dino");
-  const [purpose, setPurpose] = useState<"detector" | "assist">("detector");
+  const [runtimeModel, setRuntimeModel] = useState<ModelRegistration | null>(
+    null,
+  );
+  const projectRuntimeModel =
+    runtimeModel?.project_id === project.id ? runtimeModel : null;
+  const [inputKey, setInputKey] = useState(0);
+  const [trustedFile, setTrustedFile] = useState<File | null>(null);
+  const [purpose, setPurpose] = useState<"detector" | "assist" | "segmenter">(
+    "detector",
+  );
   const [providerName, setProviderName] = useState("");
   const [displayName, setDisplayName] = useState("");
+  useEffect(() => {
+    if (!guidedRegistration) return;
+    setPurpose(guidedRegistration === "segment" ? "segmenter" : "detector");
+    const section = document.getElementById("model-registration");
+    section?.setAttribute("open", "");
+    section?.querySelector("summary")?.focus();
+  }, [guidedRegistration, project.id]);
   const [notes, setNotes] = useState("");
   const [cachedCatalog, setCachedCatalog] =
     useState<ModelCatalogResponse | null>(() => loadCachedCatalog(project.id));
   const [operationMessage, setOperationMessage] = useState<string | null>(null);
+  const [catalogLimit, setCatalogLimit] = useState(6);
   const [catalogSearch, setCatalogSearch] = useState("");
   const [catalogFilter, setCatalogFilter] = useState<
     "all" | "available" | "training" | "segmentation" | "assist"
@@ -300,6 +757,17 @@ export function ModelManager({
       previous ?? modelHubBootstrap.data?.training_compatibility ?? undefined,
   });
   const models = modelHubBootstrap.data?.models ?? [];
+  const hasNativeReefPose = models.some((model) => model.task === "pose");
+  const poseDatasetsQuery = useQuery({
+    queryKey: ["pose-training-datasets", project.id, "model-evaluation"],
+    queryFn: ({ signal }) => getPoseTrainingDatasets(project.id, signal),
+    enabled: hasNativeReefPose,
+  });
+  const poseEvaluationsQuery = useQuery({
+    queryKey: ["pose-evaluations", project.id],
+    queryFn: ({ signal }) => getPoseEvaluations(project.id, signal),
+    enabled: hasNativeReefPose,
+  });
   const modelCatalog =
     catalogQuery.data ??
     cachedCatalog ??
@@ -310,7 +778,11 @@ export function ModelManager({
     () =>
       providerCatalog.filter(
         (item) =>
-          item.registerable && item.default_registration_purpose === purpose,
+          item.registerable &&
+          (purpose === "segmenter"
+            ? item.provider_id === "ultralytics" &&
+              item.supported_tasks.includes("segment")
+            : item.default_registration_purpose === purpose),
       ),
     [providerCatalog, purpose],
   );
@@ -328,6 +800,17 @@ export function ModelManager({
     registerableProviders.find((item) => item.provider_id === providerName) ??
     registerableProviders[0] ??
     null;
+  const requiresTrust =
+    file !== null && selectedProvider?.provider_id !== "reefpose";
+  const checkpointFormats =
+    selectedProvider?.provider_id === "ultralytics"
+      ? [".pt", ".pth"]
+      : [".pt", ".pth", ".zip"];
+  const unsupportedFile =
+    file &&
+    !checkpointFormats.some((extension) =>
+      file.name.toLowerCase().endsWith(extension),
+    );
   const selectedProviderPreflight = selectedProvider
     ? (preflightByName.get(selectedProvider.provider_id) ?? null)
     : null;
@@ -361,7 +844,10 @@ export function ModelManager({
         item.category === "architecture" &&
         item.installation_state === "Available",
     ).length,
-    ready: trainedCatalogModels.length + importedCatalogModels.length,
+    ready: [...trainedCatalogModels, ...importedCatalogModels].filter(
+      (entry) =>
+        entry.installation_state === "Ready" && entry.inference_supported,
+    ).length,
   };
 
   const filteredArchitectureCatalogModels = useMemo(() => {
@@ -424,12 +910,19 @@ export function ModelManager({
   ]);
 
   function jumpToModelSection(sectionId: string) {
-    document.getElementById(sectionId)?.scrollIntoView?.({
-      behavior: "smooth",
-      block: "start",
-    });
+    const section = document.getElementById(sectionId);
+    let target: HTMLElement | null = section;
+    while (target) {
+      if (target instanceof HTMLDetailsElement) target.open = true;
+      target = target.parentElement;
+    }
+    section?.scrollIntoView?.({ block: "start" });
   }
 
+  useEffect(
+    () => setCatalogLimit(6),
+    [catalogSearch, catalogFilter, showUnavailable],
+  );
   function openCatalogFilter(
     filter: "all" | "available" | "training" | "segmentation" | "assist",
   ) {
@@ -440,7 +933,7 @@ export function ModelManager({
   useEffect(() => {
     if (!catalogQuery.data?.models.length) return;
     setCachedCatalog(catalogQuery.data);
-    window.localStorage.setItem(
+    window.localStorage?.setItem(
       cachedCatalogKey(project.id),
       JSON.stringify(catalogQuery.data),
     );
@@ -468,15 +961,25 @@ export function ModelManager({
         file,
         purpose,
         providerName: selectedProvider?.provider_id,
+        trustCheckpoint: requiresTrust && trustedFile === file,
         displayName: displayName.trim() || undefined,
         notes: notes.trim() || undefined,
       });
     },
     onSuccess: async () => {
+      setInputKey((n) => n + 1);
       setFile(null);
+      setTrustedFile(null);
       setDisplayName("");
       setNotes("");
       await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ["model_catalog", project.id],
+        }),
+        queryClient.invalidateQueries({ queryKey: ["models", project.id] }),
+        queryClient.invalidateQueries({
+          queryKey: ["training_workspace_bootstrap", project.id],
+        }),
         queryClient.invalidateQueries({
           queryKey: ["model_hub_bootstrap", project.id],
         }),
@@ -490,41 +993,35 @@ export function ModelManager({
     },
   });
 
-  const registerProviderMutation = useMutation({
-    mutationFn: () => {
-      if (!providerFile)
-        throw new Error("Choose a compatible local model file first");
-      return registerProviderModel(
-        project.id,
-        optionalProviderId,
-        providerFile,
-      );
-    },
-    onSuccess: () => {
-      setProviderFile(null);
-      void Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: ["model_catalog", project.id],
-        }),
-        queryClient.invalidateQueries({
-          queryKey: ["model_hub_bootstrap", project.id],
-        }),
-        queryClient.invalidateQueries({
-          queryKey: ["advanced-provider-model-catalog", project.id],
-        }),
-        queryClient.invalidateQueries({
-          queryKey: ["reefvision-assistant-model-catalog", project.id],
-        }),
-        providerPreflight.refetch(),
-      ]);
-    },
-  });
-
   const deleteMutation = useMutation({
     mutationFn: (modelId: string) => deleteModel(modelId),
     onSuccess: async () => {
       await queryClient.invalidateQueries({
         queryKey: ["model_hub_bootstrap", project.id],
+      });
+    },
+  });
+
+  const poseEvaluationMutation = useMutation({
+    mutationFn: ({
+      modelId,
+      datasetId,
+    }: {
+      modelId: string;
+      datasetId: string;
+    }) =>
+      createPoseEvaluation(project.id, {
+        model_id: modelId,
+        evaluation_dataset_id: datasetId,
+        device: "auto",
+        pck_thresholds: [0.05, 0.1, 0.2],
+        calibration_threshold: 0.1,
+        calibration_bins: 10,
+        confidence_thresholds: [0, 0.25, 0.5, 0.75, 0.9],
+      }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["pose-evaluations", project.id],
       });
     },
   });
@@ -556,8 +1053,7 @@ export function ModelManager({
     <section className="gallery-panel model-ai-workspace">
       <div className="section-heading gallery-heading model-ai-header">
         <div>
-          <p className="eyebrow">Models & AI</p>
-          <h3>AI workspace</h3>
+          <h3>Model library</h3>
           <span>
             Train from supported architectures or register your own trained
             models. No model weights are bundled or downloaded.
@@ -580,7 +1076,9 @@ export function ModelManager({
             }}
             disabled={modelHubBootstrap.isPending || catalogQuery.isPending}
           >
-            Refresh all
+            {modelHubBootstrap.isPending || catalogQuery.isPending
+              ? "Loading models…"
+              : "Refresh all"}
           </button>
         </div>
       </div>
@@ -598,16 +1096,16 @@ export function ModelManager({
             Available architectures
           </span>
           <strong>{catalogSummary.available}</strong>
-          <small>Choose a configuration for training</small>
         </button>
         <button
           type="button"
           className="model-ai-overview-card"
           onClick={() => jumpToModelSection("model-ai-project-models")}
         >
-          <span className="model-ai-overview-label">Registered models</span>
+          <span className="model-ai-overview-label">
+            Registered models ready
+          </span>
           <strong>{catalogSummary.ready}</strong>
-          <small>See models that ReefVision can use now</small>
         </button>
         <button
           type="button"
@@ -616,7 +1114,6 @@ export function ModelManager({
         >
           <span className="model-ai-overview-label">AI assist</span>
           <strong>Find tools</strong>
-          <small>Segmentation, prompting, vision-language, and OCR</small>
         </button>
         <button
           type="button"
@@ -625,7 +1122,6 @@ export function ModelManager({
         >
           <span className="model-ai-overview-label">System status</span>
           <strong>Provider status</strong>
-          <small>Provider, runtime, and compatibility diagnostics</small>
         </button>
       </div>
 
@@ -641,19 +1137,20 @@ export function ModelManager({
         </button>
         <button
           type="button"
-          onClick={() => jumpToModelSection("model-ai-project-models")}
+          onClick={() => {
+            const section = document.getElementById("model-registration");
+            section?.setAttribute("open", "");
+            jumpToModelSection("model-registration");
+            section?.querySelector("summary")?.focus({ preventScroll: true });
+          }}
         >
-          My models
+          Register Existing Model
         </button>
         <button
           type="button"
-          onClick={() =>
-            document
-              .getElementById("model-registration")
-              ?.setAttribute("open", "")
-          }
+          onClick={() => jumpToModelSection("model-evaluation")}
         >
-          Register Existing Model
+          Evaluation
         </button>
         <button
           type="button"
@@ -665,186 +1162,172 @@ export function ModelManager({
 
       <p className="model-ai-catalog-count">{catalogCountLabel}</p>
 
-      <section
-        id="model-ai-catalog"
-        className="gallery-panel model-ai-catalog-section"
+      <details
+        id="model-registration"
+        className="gallery-panel model-ai-import-shell"
       >
-        <div className="section-heading gallery-heading">
-          <div>
-            <p className="eyebrow">Model catalog</p>
-            <h3>Architectures</h3>
-            <span>Search by task or choose what you want ReefVision to do</span>
-          </div>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() =>
-              void queryClient.invalidateQueries({
-                queryKey: ["model_catalog", project.id],
-              })
-            }
-            disabled={catalogQuery.isFetching}
-          >
-            Refresh catalog
-          </button>
-        </div>
-        {catalogQuery.isPending && !modelCatalog && (
-          <p>Loading model catalog...</p>
-        )}
-        {catalogQuery.error && (
-          <div className="empty-state gallery-empty" role="alert">
-            <h4>Model catalog failed to load</h4>
-            <p className="form-error">{catalogQuery.error.message}</p>
-            {typeof catalogErrorDetails?.expected_path === "string" && (
-              <small>
-                Expected location: {catalogErrorDetails.expected_path}
-              </small>
+        <summary>Register Existing Model</summary>
+        <form className="new-class-form" onSubmit={submit}>
+          <h3>Import a local checkpoint</h3>
+          <fieldset>
+            <legend>Choose a file and provider</legend>
+            <label>
+              Checkpoint file
+              <input
+                type="file"
+                key={inputKey}
+                accept={checkpointFormats.join(",")}
+                onChange={(event) => {
+                  registerMutation.reset();
+                  setFile(event.target.files?.[0] ?? null);
+                  setTrustedFile(null);
+                }}
+              />
+            </label>
+            <p className="annotation-helper">
+              Accepted file extensions for this provider:{" "}
+              {checkpointFormats.join(", ")}. Architecture YAML files describe
+              untrained models.
+            </p>
+            {unsupportedFile && (
+              <p role="alert">
+                This file format is unsupported for the selected provider.
+              </p>
             )}
-            {typeof catalogErrorDetails?.recovery_action === "string" && (
-              <p>{catalogErrorDetails.recovery_action}</p>
-            )}
-            {modelCatalog && (
-              <small>Showing the last validated cached catalog.</small>
-            )}
-            <button type="button" onClick={() => void catalogQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        )}
-        {modelCatalog && modelCatalog.rejected_entries > 0 && (
-          <details className="form-error">
-            <summary>
-              Catalog loaded, but {modelCatalog.rejected_entries} entries were
-              rejected
-            </summary>
-            {modelCatalog.validation_warnings.map((warning) => (
-              <p key={warning}>{warning}</p>
-            ))}
-          </details>
-        )}
-        {operationMessage && (
-          <p className="annotation-helper" aria-live="polite">
-            {operationMessage}
-          </p>
-        )}
-        <div className="model-ai-catalog-toolbar">
-          <label className="model-ai-search">
-            <span>Search models</span>
-            <input
-              type="search"
-              value={catalogSearch}
-              placeholder="Search model, task, architecture, or provider"
-              onChange={(event) => setCatalogSearch(event.target.value)}
-            />
-          </label>
-
-          <div
-            className="model-ai-filter-tabs"
-            aria-label="Filter model catalog"
-          >
-            {(
-              [
-                ["all", "All"],
-                ["available", "Available"],
-                ["training", "Training"],
-                ["segmentation", "Segmentation"],
-                ["assist", "AI assist"],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                className="secondary"
-                aria-pressed={catalogFilter === value}
-                onClick={() => setCatalogFilter(value)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <label className="model-ai-unavailable-toggle">
-            <input
-              type="checkbox"
-              checked={showUnavailable}
-              onChange={(event) => setShowUnavailable(event.target.checked)}
-            />
-            Show unavailable / future models
-          </label>
-        </div>
-
-        <p className="system-subtle">
-          Showing {filteredArchitectureCatalogModels.length} of{" "}
-          {architectureCatalogModels.length} architectures and provider
-          capabilities.
-        </p>
-
-        {filteredArchitectureCatalogModels.length === 0 && (
-          <div className="empty-state gallery-empty">
-            <h4>No models match these filters</h4>
-            <p>Try another search or switch back to All.</p>
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => {
-                setCatalogSearch("");
-                setCatalogFilter("all");
-              }}
-            >
-              Clear filters
-            </button>
-          </div>
-        )}
-
-        <div className="image-grid model-ai-model-grid">
-          {filteredArchitectureCatalogModels.map((model) => (
-            <CatalogModelCard
-              key={model.catalog_id}
-              model={model}
-              onSelect={
-                onSelectCatalogModel
-                  ? (item) => {
-                      setOperationMessage(
-                        `${item.display_name} selected for training from scratch.`,
-                      );
-                      if (item.task === "pose") {
-                        if (item.architecture_reference)
-                          onTrainPoseArchitecture?.(
-                            item.architecture_reference,
-                          );
-                      } else if (item.task === "classify") {
-                        if (item.architecture_reference)
-                          onTrainClassificationArchitecture?.(
-                            item.architecture_reference,
-                          );
-                      } else {
-                        onSelectCatalogModel(item.catalog_id);
-                      }
-                    }
-                  : undefined
-              }
-              onRegister={() => {
-                if (
-                  optionalModelProviders.some(
-                    (provider) => provider.id === model.provider_id,
-                  )
-                ) {
-                  setOptionalProviderId(model.provider_id);
-                  setProviderFile(null);
-                  document
-                    .getElementById("optional-provider-registration")
-                    ?.setAttribute("open", "");
-                  jumpToModelSection("optional-provider-registration");
-                  return;
+            <label>
+              Purpose
+              <select
+                value={purpose}
+                onChange={(event) =>
+                  setPurpose(event.target.value as typeof purpose)
                 }
-                const form = document.getElementById("model-registration");
-                form?.setAttribute("open", "");
-                jumpToModelSection("model-registration");
+              >
+                <option value="detector">Detector</option>
+                <option value="segmenter">Instance segmenter</option>
+                <option value="assist">Assist / Smart Mask</option>
+              </select>
+            </label>
+            <label>
+              Provider
+              <select
+                value={selectedProvider?.provider_id ?? ""}
+                onChange={(event) => setProviderName(event.target.value)}
+                disabled={registerableProviders.length === 0}
+              >
+                {registerableProviders.length === 0 && (
+                  <option value="">
+                    No registerable providers for this purpose
+                  </option>
+                )}
+                {registerableProviders.map((provider) => (
+                  <option
+                    key={provider.provider_id}
+                    value={provider.provider_id}
+                  >
+                    {provider.display_name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </fieldset>
+          <details>
+            <summary>Display name and source notes</summary>
+            <label>
+              Display name
+              <input
+                value={displayName}
+                placeholder="Optional friendly name"
+                onChange={(event) => setDisplayName(event.target.value)}
+              />
+            </label>
+            <label>
+              Notes
+              <textarea
+                value={notes}
+                placeholder="Checkpoint source, class map notes, hardware notes"
+                onChange={(event) => setNotes(event.target.value)}
+              />
+            </label>
+          </details>
+          <fieldset>
+            <legend>Review trust and compatibility</legend>
+            {file && !unsupportedFile && requiresTrust && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={trustedFile === file}
+                  onChange={(event) =>
+                    setTrustedFile(event.target.checked ? file : null)
+                  }
+                />
+                I trust the source of {file.name} and approve loading this
+                checkpoint. A legacy PyTorch model can execute code during
+                inspection.
+              </label>
+            )}
+            <p className="annotation-helper">
+              Registration inspects the selected file locally and records its
+              checksum, provider and labels. Detector and mask labels match
+              project classes by name. New labels create project classes.
+              Archived classes stay unmapped. Pose checkpoints use schema-aware
+              registration in Pose Tracking. Historical retired providers remain
+              readable but cannot be registered for new work.
+            </p>
+            {selectedProvider && (
+              <p className="annotation-helper">
+                Selected provider: {selectedProvider.display_name}. Supported
+                tasks: {selectedProvider.supported_tasks.join(", ")}. Runtime:{" "}
+                {selectedProvider.supported_execution_runtimes.join(", ")}.
+              </p>
+            )}
+            {selectedProviderPreflight && !selectedProviderPreflight.ready && (
+              <p className="form-error">
+                {selectedProviderPreflight.display_name} is not ready:{" "}
+                {selectedProviderPreflight.issues.join(" ")}
+              </p>
+            )}
+          </fieldset>
+          <button
+            type="submit"
+            disabled={
+              registerMutation.isPending ||
+              !file ||
+              Boolean(unsupportedFile) ||
+              (requiresTrust && trustedFile !== file) ||
+              !selectedProvider ||
+              Boolean(
+                selectedProviderPreflight && !selectedProviderPreflight.ready,
+              )
+            }
+          >
+            {registerMutation.isPending
+              ? "Importing..."
+              : "Register Existing Model"}
+          </button>
+          {registerMutation.error && (
+            <p className="form-error">{registerMutation.error.message}</p>
+          )}
+        </form>
+        {registerMutation.data?.id &&
+          registerMutation.data.project_id === project.id && (
+            <RegistrationInspection
+              model={registerMutation.data}
+              project={project}
+              onRuntime={() => {
+                setRuntimeModel(registerMutation.data);
+                jumpToModelSection("model-ai-runtime-selection");
+                requestAnimationFrame(() =>
+                  document
+                    .querySelector<HTMLSelectElement>(
+                      "#model-ai-runtime-selection select",
+                    )
+                    ?.focus(),
+                );
               }}
+              onPredictions={onOpenPredictionWorkspace}
             />
-          ))}
-        </div>
-      </section>
+          )}
+      </details>
 
       <section id="model-ai-project-models" className="gallery-panel">
         <div className="section-heading gallery-heading">
@@ -875,8 +1358,8 @@ export function ModelManager({
             <p className="eyebrow">Imported Custom Models</p>
             <h3>Researcher-registered checkpoints</h3>
             <span>
-              Your compatible local models, with explicit source and schema
-              binding
+              Local and historical checkpoints with source and schema
+              information
             </span>
           </div>
         </div>
@@ -1041,196 +1524,6 @@ export function ModelManager({
         </div>
       </details>
 
-      <details
-        id="optional-provider-registration"
-        className="gallery-panel model-ai-import-shell"
-      >
-        <summary>Register optional provider model</summary>
-        <form
-          className="new-class-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            registerProviderMutation.mutate();
-          }}
-        >
-          <h3>Optional provider model</h3>
-          <p>
-            Provide your own compatible trained model. Transformers bundles must
-            contain the configuration, processor/tokenizer files and trained
-            weights in a ZIP. Metric video depth accepts a local .pth
-            checkpoint.
-          </p>
-          <p>
-            This registration activates the local model for this provider across
-            ReefVision projects. Existing model files are preserved.
-          </p>
-          <label>
-            Optional model provider
-            <select
-              value={optionalProviderId}
-              onChange={(event) => {
-                setOptionalProviderId(event.target.value);
-                setProviderFile(null);
-                registerProviderMutation.reset();
-              }}
-            >
-              {optionalModelProviders.map((provider) => (
-                <option key={provider.id} value={provider.id}>
-                  {provider.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Provider model file
-            <input
-              key={optionalProviderId}
-              type="file"
-              accept={
-                optionalModelProviders.find(
-                  (provider) => provider.id === optionalProviderId,
-                )?.extension
-              }
-              onChange={(event) =>
-                setProviderFile(event.target.files?.[0] ?? null)
-              }
-            />
-          </label>
-          <button
-            type="submit"
-            disabled={!providerFile || registerProviderMutation.isPending}
-          >
-            {registerProviderMutation.isPending
-              ? "Registering..."
-              : "Register provider model"}
-          </button>
-          {registerProviderMutation.error && (
-            <p className="form-error" role="alert">
-              {registerProviderMutation.error.message}
-            </p>
-          )}
-          {registerProviderMutation.data && (
-            <div role="status">
-              <p>
-                Registered {registerProviderMutation.data.original_filename}
-              </p>
-              <p>
-                Provider: {registerProviderMutation.data.provider_id} | Task:{" "}
-                {registerProviderMutation.data.task}
-              </p>
-              <p>Project: {registerProviderMutation.data.project_id}</p>
-              <p>
-                Registered:{" "}
-                {new Date(
-                  registerProviderMutation.data.registered_at,
-                ).toLocaleString()}
-              </p>
-              <code>{registerProviderMutation.data.sha256}</code>
-            </div>
-          )}
-        </form>
-      </details>
-
-      <details
-        id="model-registration"
-        className="gallery-panel model-ai-import-shell"
-      >
-        <summary>Register Existing Model</summary>
-        <form className="new-class-form" onSubmit={submit}>
-          <h3>Import a local checkpoint</h3>
-          <label>
-            Purpose
-            <select
-              value={purpose}
-              onChange={(event) =>
-                setPurpose(event.target.value as "detector" | "assist")
-              }
-            >
-              <option value="detector">Detector</option>
-              <option value="assist">Assist / Smart Mask</option>
-            </select>
-          </label>
-          <label>
-            Provider
-            <select
-              value={selectedProvider?.provider_id ?? ""}
-              onChange={(event) => setProviderName(event.target.value)}
-              disabled={registerableProviders.length === 0}
-            >
-              {registerableProviders.length === 0 && (
-                <option value="">
-                  No registerable providers for this purpose
-                </option>
-              )}
-              {registerableProviders.map((provider) => (
-                <option key={provider.provider_id} value={provider.provider_id}>
-                  {provider.display_name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Display name
-            <input
-              value={displayName}
-              placeholder="Optional friendly name"
-              onChange={(event) => setDisplayName(event.target.value)}
-            />
-          </label>
-          <label>
-            Notes
-            <textarea
-              value={notes}
-              placeholder="Checkpoint source, class map notes, hardware notes"
-              onChange={(event) => setNotes(event.target.value)}
-            />
-          </label>
-          <label>
-            Checkpoint file
-            <input
-              type="file"
-              accept=".pt,.pth"
-              onChange={(event) => setFile(event.target.files?.[0] ?? null)}
-            />
-          </label>
-          <p className="annotation-helper">
-            Register a local trained checkpoint. ReefVision preserves its
-            source, checksum, provider and class mapping. Pose models and SLEAP
-            bundles use the schema-aware registration in Pose Tracking.
-          </p>
-          {selectedProvider && (
-            <p className="annotation-helper">
-              Selected provider: {selectedProvider.display_name}. Supported
-              tasks: {selectedProvider.supported_tasks.join(", ")}. Runtime:{" "}
-              {selectedProvider.supported_execution_runtimes.join(", ")}.
-            </p>
-          )}
-          {selectedProviderPreflight && !selectedProviderPreflight.ready && (
-            <p className="form-error">
-              {selectedProviderPreflight.display_name} is not ready:{" "}
-              {selectedProviderPreflight.issues.join(" ")}
-            </p>
-          )}
-          <button
-            type="submit"
-            disabled={
-              registerMutation.isPending ||
-              !selectedProvider ||
-              Boolean(
-                selectedProviderPreflight && !selectedProviderPreflight.ready,
-              )
-            }
-          >
-            {registerMutation.isPending
-              ? "Importing..."
-              : "Register Existing Model"}
-          </button>
-          {registerMutation.error && (
-            <p className="form-error">{registerMutation.error.message}</p>
-          )}
-        </form>
-      </details>
-
       {modelHubBootstrap.isPending && models.length === 0 && (
         <p>Loading registered models...</p>
       )}
@@ -1251,10 +1544,248 @@ export function ModelManager({
           <ModelRow
             key={model.id}
             model={model}
+            onUsePoseModel={onUsePoseModel}
             onDelete={(modelId) => deleteMutation.mutate(modelId)}
+            poseDatasets={poseDatasetsQuery.data ?? []}
+            poseEvaluations={poseEvaluationsQuery.data ?? []}
+            evaluationPending={
+              poseEvaluationMutation.isPending &&
+              poseEvaluationMutation.variables?.modelId === model.id
+            }
+            evaluationError={
+              poseEvaluationMutation.error &&
+              poseEvaluationMutation.variables?.modelId === model.id
+                ? poseEvaluationMutation.error
+                : null
+            }
+            onEvaluate={(modelId, datasetId) =>
+              poseEvaluationMutation.mutate({ modelId, datasetId })
+            }
           />
         ))}
       </div>
+      <details
+        id="model-ai-catalog"
+        className="gallery-panel model-ai-catalog-section"
+      >
+        <summary>Architecture catalog</summary>
+        <div className="section-heading gallery-heading">
+          <div>
+            <p className="eyebrow">Model catalog</p>
+            <h3>Architectures</h3>
+            <span>Search by task or choose what you want ReefVision to do</span>
+          </div>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() =>
+              void queryClient.invalidateQueries({
+                queryKey: ["model_catalog", project.id],
+              })
+            }
+            disabled={catalogQuery.isFetching}
+          >
+            Refresh catalog
+          </button>
+        </div>
+        {catalogQuery.isPending && !modelCatalog && (
+          <p>Loading model catalog...</p>
+        )}
+        {catalogQuery.error && (
+          <div className="empty-state gallery-empty" role="alert">
+            <h4>Model catalog failed to load</h4>
+            <p className="form-error">{catalogQuery.error.message}</p>
+            {typeof catalogErrorDetails?.expected_path === "string" && (
+              <small>
+                Expected location: {catalogErrorDetails.expected_path}
+              </small>
+            )}
+            {typeof catalogErrorDetails?.recovery_action === "string" && (
+              <p>{catalogErrorDetails.recovery_action}</p>
+            )}
+            {modelCatalog && (
+              <small>Showing the last validated cached catalog.</small>
+            )}
+            <button type="button" onClick={() => void catalogQuery.refetch()}>
+              Retry
+            </button>
+          </div>
+        )}
+        {modelCatalog && modelCatalog.rejected_entries > 0 && (
+          <details className="form-error">
+            <summary>
+              Catalog loaded, but {modelCatalog.rejected_entries} entries were
+              rejected
+            </summary>
+            {modelCatalog.validation_warnings.map((warning) => (
+              <p key={warning}>{warning}</p>
+            ))}
+          </details>
+        )}
+        {operationMessage && (
+          <p className="annotation-helper" aria-live="polite">
+            {operationMessage}
+          </p>
+        )}
+        <div className="model-ai-catalog-toolbar">
+          <label className="model-ai-search">
+            <span>Search models</span>
+            <input
+              type="search"
+              value={catalogSearch}
+              placeholder="Search model, task, architecture, or provider"
+              onChange={(event) => setCatalogSearch(event.target.value)}
+            />
+          </label>
+
+          <div
+            className="model-ai-filter-tabs"
+            aria-label="Filter model catalog"
+          >
+            {(
+              [
+                ["all", "All"],
+                ["available", "Available"],
+                ["training", "Training"],
+                ["segmentation", "Segmentation"],
+                ["assist", "AI assist"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className="secondary"
+                aria-pressed={catalogFilter === value}
+                onClick={() => setCatalogFilter(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <label className="model-ai-unavailable-toggle">
+            <input
+              type="checkbox"
+              checked={showUnavailable}
+              onChange={(event) => setShowUnavailable(event.target.checked)}
+            />
+            Show unavailable / future models
+          </label>
+        </div>
+
+        <p className="system-subtle">
+          Showing{" "}
+          {Math.min(catalogLimit, filteredArchitectureCatalogModels.length)} of{" "}
+          {architectureCatalogModels.length} architectures and provider
+          capabilities.
+        </p>
+
+        {filteredArchitectureCatalogModels.length === 0 && (
+          <div className="empty-state gallery-empty">
+            <h4>No models match these filters</h4>
+            <p>Try another search or switch back to All.</p>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                setCatalogSearch("");
+                setCatalogFilter("all");
+              }}
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
+
+        <div className="image-grid model-ai-model-grid">
+          {filteredArchitectureCatalogModels
+            .slice(0, catalogLimit)
+            .map((model) => {
+              const provider = providerCatalog.find(
+                (item) =>
+                  item.provider_id === model.provider_id && item.registerable,
+              );
+              const registrationPurpose =
+                model.task === "segment" &&
+                provider?.provider_id === "ultralytics"
+                  ? "segmenter"
+                  : provider?.default_registration_purpose;
+              return (
+                <CatalogModelCard
+                  key={model.catalog_id}
+                  model={model}
+                  onSelect={
+                    onSelectCatalogModel
+                      ? (item) => {
+                          setOperationMessage(
+                            `${item.display_name} selected for training from scratch.`,
+                          );
+                          if (item.task === "pose") {
+                            if (item.architecture_reference)
+                              onTrainPoseArchitecture?.(
+                                item.architecture_reference,
+                              );
+                          } else if (item.task === "classify") {
+                            if (item.architecture_reference)
+                              onTrainClassificationArchitecture?.(
+                                item.architecture_reference,
+                              );
+                          } else {
+                            onSelectCatalogModel(item.catalog_id);
+                          }
+                        }
+                      : undefined
+                  }
+                  onRegister={
+                    provider && registrationPurpose
+                      ? () => {
+                          setPurpose(registrationPurpose);
+                          setProviderName(provider.provider_id);
+                          const form =
+                            document.getElementById("model-registration");
+                          form?.setAttribute("open", "");
+                          jumpToModelSection("model-registration");
+                        }
+                      : undefined
+                  }
+                />
+              );
+            })}
+        </div>
+        {filteredArchitectureCatalogModels.length > catalogLimit && (
+          <button
+            className="secondary"
+            onClick={() => setCatalogLimit((n) => n + 6)}
+          >
+            Show more architectures
+          </button>
+        )}
+      </details>
+      <details id="model-evaluation" className="gallery-panel">
+        <summary>Evaluation and scientific comparison</summary>
+        {hasNativeReefPose && (
+          <PoseEvaluationComparisonPanel
+            projectId={project.id}
+            models={models}
+            datasets={poseDatasetsQuery.data ?? []}
+          />
+        )}
+        <StaticComparisonPanel
+          projectId={project.id}
+          onOpenImage={onOpenComparisonImage}
+        />
+        <ReefPoseValidationPanel key={project.id} projectId={project.id} />
+      </details>
+      <details className="gallery-panel">
+        <summary>Runtime and device</summary>
+        <ReviewedModelRuntime
+          key={"runtime-" + project.id + "-" + (projectRuntimeModel?.id ?? "")}
+          initialModel={projectRuntimeModel}
+          projectId={project.id}
+          models={models}
+          openImage={onOpenComparisonImage}
+        />
+      </details>
       {deleteMutation.error && (
         <p className="form-error">{deleteMutation.error.message}</p>
       )}

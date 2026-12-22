@@ -1,14 +1,7 @@
 :root {
-  font-family:
-    Inter,
-    ui-sans-serif,
-    system-ui,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    sans-serif;
-  color: #eaf8f5;
-  background: #06171c;
+  font-family: var(--rv-font);
+  color: var(--rv-text);
+  background: var(--rv-bg);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
 }
@@ -19,7 +12,7 @@ body {
   margin: 0;
   min-width: 320px;
   min-height: 100vh;
-  background: #06171c;
+  background: var(--rv-bg);
 }
 button,
 input,
@@ -33,13 +26,7 @@ button {
 
 .app-shell {
   min-height: 100vh;
-  background:
-    radial-gradient(
-      circle at 80% 5%,
-      rgba(42, 157, 143, 0.2),
-      transparent 35rem
-    ),
-    linear-gradient(145deg, #06171c, #0b3037);
+  background: var(--rv-bg);
 }
 .topbar {
   display: flex;
@@ -294,14 +281,56 @@ button:disabled {
   background: rgba(255, 255, 255, 0.025);
   border: 1px solid rgba(182, 238, 228, 0.1);
 }
-.onboarding-modal {
+.modal.onboarding-modal {
   width: min(860px, 100%);
+}
+.onboarding-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
 }
 .onboarding-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.85rem;
   margin: 1rem 0 1.25rem;
+}
+
+.rv-automation-help,
+.rv-automation-command {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.rv-automation-help pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rv-automation-options {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.rv-automation-options label {
+  min-inline-size: 0;
+}
+
+.rv-automation-options select {
+  max-inline-size: 100%;
+}
+
+.rv-automation-command textarea {
+  display: block;
+  inline-size: 100%;
+  font-family: monospace;
+  overflow-wrap: anywhere;
+}
+
+.rv-automation-command button {
+  justify-self: start;
 }
 .class-panel {
   padding: 1.3rem;
@@ -786,6 +815,26 @@ textarea {
   margin-top: 1rem;
 }
 
+:is(.quality-control-dashboard, .review-queue-dashboard) {
+  container: review-dashboard / inline-size;
+}
+
+.quality-control-dashboard .scientific-table-scroll {
+  overflow-x: auto;
+}
+
+@container review-dashboard (max-width: 43rem) {
+  :is(.quality-control-dashboard, .review-queue-dashboard) .dashboard-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container review-dashboard (max-width: 30rem) {
+  :is(.quality-control-dashboard, .review-queue-dashboard) .dashboard-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .dashboard-sidebar,
 .dashboard-main,
 .dashboard-list {
@@ -851,11 +900,25 @@ textarea {
   font-size: 0.78rem;
 }
 
+.versions-panel {
+  container: dataset-versions / inline-size;
+}
+
 .versions-layout {
   display: grid;
   grid-template-columns: minmax(320px, 1.05fr) minmax(300px, 0.95fr);
   gap: 1rem;
   margin-top: 1rem;
+}
+
+@container dataset-versions (max-width: 40rem) {
+  .versions-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .version-detail-card > .section-heading {
+    flex-wrap: wrap;
+  }
 }
 
 .versions-creator,
@@ -909,6 +972,10 @@ textarea {
   display: flex;
   flex-wrap: wrap;
   gap: 0.7rem;
+}
+
+.version-manifest-links {
+  overflow-wrap: anywhere;
 }
 
 .version-preview-metrics,
@@ -1111,7 +1178,7 @@ textarea {
   }
 
   .versions-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .dashboard-layout {
@@ -1271,6 +1338,31 @@ textarea {
       transparent 24px
     ),
     #021117;
+}
+
+.annotation-media-state {
+  position: absolute;
+  inset-block-start: 0.75rem;
+  inset-inline-end: 0.75rem;
+  z-index: 2;
+  display: grid;
+  justify-items: start;
+  gap: 0.45rem;
+  max-inline-size: min(24rem, calc(100% - 1.5rem));
+  box-sizing: border-box;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--rv-border);
+  border-radius: 0.6rem;
+  background: var(--rv-panel);
+  pointer-events: none;
+}
+
+.annotation-media-state p {
+  margin: 0;
+}
+
+.annotation-media-state button {
+  pointer-events: auto;
 }
 
 .annotation-image-viewport {
@@ -1774,8 +1866,8 @@ summary:focus-visible {
   display: grid;
   align-content: start;
   gap: 0.3rem;
-  min-height: 8rem;
-  padding: 1rem;
+  min-height: 3.5rem;
+  padding: 0.55rem 0.75rem;
   text-align: left;
   color: #dff5f1;
   background: rgba(255, 255, 255, 0.035);
@@ -1783,7 +1875,7 @@ summary:focus-visible {
 }
 
 .model-ai-overview-card strong {
-  font-size: 1.45rem;
+  font-size: 1.07rem;
   color: #f2fffc;
 }
 
@@ -1802,8 +1894,7 @@ summary:focus-visible {
 }
 
 .model-ai-jumpbar {
-  position: sticky;
-  top: 0.75rem;
+  position: static;
   z-index: 5;
   display: flex;
   flex-wrap: wrap;
@@ -2318,4 +2409,91 @@ summary:focus-visible {
   .workflow-editor-detail-grid {
     grid-template-columns: 1fr;
   }
+}
+.pose-comparison-panel {
+  margin-block: 1.25rem;
+}
+
+.pose-comparison-result {
+  border-top: 1px solid var(--border-color, #d7dde5);
+  margin-top: 1rem;
+  padding-top: 1rem;
+}
+
+.pose-comparison-metrics {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  margin-block: 0.75rem;
+}
+
+.pose-comparison-metrics .metric-card,
+.job-progress-card {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.job-progress-card {
+  margin-top: 0.75rem;
+}
+
+.job-progress-card progress {
+  inline-size: 100%;
+}
+
+.pose-distribution-chart {
+  align-items: end;
+  block-size: 4rem;
+  display: flex;
+  gap: 0.2rem;
+}
+
+.pose-distribution-chart span {
+  background: var(--accent, #2f7d73);
+  border-radius: 0.15rem 0.15rem 0 0;
+  flex: 1;
+  min-inline-size: 0.35rem;
+}
+
+.coral-growth-panel fieldset {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+  margin-block: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line, #294a50);
+  border-radius: 0.5rem;
+}
+
+.coral-growth-table {
+  overflow-x: auto;
+}
+
+.coral-growth-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.coral-growth-table caption {
+  margin-block-end: 0.5rem;
+  text-align: start;
+}
+
+.coral-growth-table :is(th, td) {
+  padding: 0.5rem;
+  border-block-end: 1px solid var(--line, #294a50);
+  text-align: end;
+}
+
+.coral-growth-table :is(th, td):first-child {
+  text-align: start;
+}
+
+.model-ai-workspace details.gallery-panel > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.model-ai-workspace [id] {
+  scroll-margin-top: 4.2rem;
 }

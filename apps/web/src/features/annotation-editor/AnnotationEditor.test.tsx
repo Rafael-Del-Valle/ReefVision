@@ -257,6 +257,9 @@ function handleDefaultEditorRequests(
   if (url.includes(`/projects/${project.id}/models?purpose=detector`)) {
     return jsonResponse([]);
   }
+  if (url.endsWith(`/projects/${project.id}/models`)) {
+    return jsonResponse([]);
+  }
   if (url.includes(`/projects/${project.id}/models?purpose=assist`)) {
     return jsonResponse([]);
   }
@@ -343,6 +346,37 @@ afterEach(() => {
 });
 
 describe("AnnotationEditor", () => {
+  it("keeps the canvas available while hiding and resizing the inspector by keyboard", async () => {
+    mockBasicEditorRequests();
+    renderEditor();
+    const toggle = await screen.findByRole("button", {
+      name: "Hide inspector",
+    });
+    const divider = screen.getByRole("separator", { name: "Inspector width" });
+    const before = Number(divider.getAttribute("aria-valuenow"));
+    fireEvent.keyDown(divider, { key: "ArrowLeft" });
+    expect(Number(divider.getAttribute("aria-valuenow"))).toBeGreaterThan(
+      before,
+    );
+    await userEvent.click(toggle);
+    expect(
+      screen.queryByRole("separator", { name: "Inspector width" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("annotation-canvas")).toBeInTheDocument();
+    cleanup();
+    renderEditor();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Show inspector" }),
+    );
+    expect(
+      Number(
+        screen
+          .getByRole("separator", { name: "Inspector width" })
+          .getAttribute("aria-valuenow"),
+      ),
+    ).toBeGreaterThan(before);
+  });
+
   it("measures the canvas after an uncached first-open session finishes loading", async () => {
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(
       function (this: HTMLElement) {
@@ -864,7 +898,7 @@ describe("AnnotationEditor", () => {
       "100",
     );
 
-    await userEvent.click(screen.getByRole("button", { name: "Reset View" }));
+    await userEvent.click(screen.getByRole("button", { name: "Fit (F)" }));
     expect(viewport.getAttribute("transform")).not.toContain("scale(1)");
     expect(screen.getByTestId("annotation-annotation-1")).toHaveAttribute(
       "x",
@@ -1153,7 +1187,17 @@ describe("AnnotationEditor", () => {
           (!init?.method || init.method === "GET")
         ) {
           return jsonResponse({
-            items: [pendingProposal],
+            items: [
+              {
+                ...pendingProposal,
+                geometry_kind: "polygon_mask",
+                polygon_json: [
+                  [320, 240],
+                  [520, 300],
+                  [375, 460],
+                ],
+              },
+            ],
             counts: { pending: 1 },
           });
         }
@@ -1172,6 +1216,10 @@ describe("AnnotationEditor", () => {
     expect(
       await screen.findByTestId(`prediction-row-${pendingProposal.id}`),
     ).toBeInTheDocument();
+    expect(screen.getByTestId("proposal-polygon-proposal-1")).toHaveAttribute(
+      "points",
+      "320,240 520,300 375,460",
+    );
 
     const firstClassRow = screen.getByTestId("class-tool-1").closest("li");
     if (!(firstClassRow instanceof HTMLElement)) {
@@ -1451,9 +1499,11 @@ describe("AnnotationEditor", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("allows returning to the gallery after a failed save when edits are discarded", async () => {
+  it("keeps edits and undo on Escape and leaves after an explicit discard", async () => {
     const onClose = vi.fn();
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const nativeConfirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation(() => Promise.resolve(false) as unknown as boolean);
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (
@@ -1484,15 +1534,280 @@ describe("AnnotationEditor", () => {
       screen.getByLabelText("Annotation status"),
       "reviewed",
     );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Back to gallery" }),
-    );
+    const back = screen.getByRole("button", { name: "Back to gallery" });
+    await userEvent.click(back);
+    let confirmation = await screen.findByRole("alertdialog", {
+      name: "Discard annotation edits?",
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(
+      within(confirmation).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(back).toHaveFocus();
+    expect(screen.getByLabelText("Annotation status")).toHaveValue("reviewed");
+    expect(screen.getByRole("button", { name: /Undo/ })).toBeEnabled();
 
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    expect(window.confirm).toHaveBeenCalledWith(
-      "Saving failed. Discard unsaved local annotation edits and return to the gallery?",
+    await userEvent.click(back);
+    confirmation = await screen.findByRole("alertdialog", {
+      name: "Discard annotation edits?",
+    });
+    await userEvent.click(
+      within(confirmation).getByRole("button", { name: "Discard edits" }),
     );
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(nativeConfirm).not.toHaveBeenCalled();
   });
+
+  it("keeps a storage-full draft open until the researcher retries the same save", async () => {
+    const writes: unknown[] = [];
+    let capacityAvailable = false;
+    const storageMessage =
+      "ReefVision storage is full. Free space and retry this operation.";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/images/${session.image.id}/annotations`)) {
+        if (init?.method !== "PUT") return jsonResponse(session);
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        if (!capacityAvailable) {
+          return jsonResponse(
+            { code: "storage_full", detail: storageMessage },
+            507,
+          );
+        }
+        return jsonResponse({
+          ...session,
+          image: {
+            ...session.image,
+            annotation_revision: 3,
+            annotation_status: body.annotation_status,
+          },
+          annotations: body.annotations,
+        });
+      }
+      const shared = handleDefaultEditorRequests(url, init);
+      if (shared) return shared;
+      throw new Error(`Unhandled request: ${init?.method ?? "GET"} ${url}`);
+    });
+
+    renderEditor();
+    const status = await screen.findByLabelText("Annotation status");
+    await userEvent.selectOptions(status, "reviewed");
+    await userEvent.click(screen.getByRole("button", { name: "Save now" }));
+    const retry = await screen.findByRole("button", { name: "Retry save" });
+    expect(screen.getByTestId("annotation-save-state")).toHaveTextContent(
+      storageMessage,
+    );
+    await userEvent.selectOptions(status, "in_progress");
+    await userEvent.selectOptions(status, "reviewed");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1600));
+    });
+    expect(writes).toHaveLength(1);
+    expect(status).toHaveValue("reviewed");
+    expect(screen.getByTestId("annotation-annotation-1")).toBeInTheDocument();
+    capacityAvailable = true;
+    await userEvent.click(retry);
+    await waitFor(() => {
+      expect(screen.getByTestId("annotation-save-state")).toHaveTextContent(
+        "Saved",
+      );
+    });
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toEqual(writes[0]);
+  });
+
+  it("only replaces a conflicted draft after an approved successful same-image reload", async () => {
+    let getCount = 0;
+    let serverAvailable = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/images/${session.image.id}/annotations`)) {
+        if (init?.method === "PUT") {
+          return jsonResponse({ detail: "Annotation revision conflict" }, 409);
+        }
+        getCount++;
+        if (getCount === 1) return jsonResponse(session);
+        if (!serverAvailable)
+          return jsonResponse({ detail: "Unavailable" }, 503);
+        return jsonResponse({
+          ...session,
+          image: { ...session.image, annotation_revision: 3 },
+          annotations: [{ ...session.annotations[0], x_min: 45 }],
+        });
+      }
+      const shared = handleDefaultEditorRequests(url, init);
+      if (shared) return shared;
+      throw new Error(`Unhandled request: ${init?.method ?? "GET"} ${url}`);
+    });
+    renderEditor();
+    const status = await screen.findByLabelText("Annotation status");
+    await userEvent.selectOptions(status, "reviewed");
+    await userEvent.click(screen.getByRole("button", { name: "Save now" }));
+    const reload = await screen.findByRole("button", { name: "Reload latest" });
+    const openConfirmation = async () => {
+      await userEvent.click(reload);
+      return screen.findByRole("alertdialog", {
+        name: "Reload the saved revision?",
+      });
+    };
+    let dialog = await openConfirmation();
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(getCount).toBe(1);
+    expect(status).toHaveValue("reviewed");
+    dialog = await openConfirmation();
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: "Discard and reload" }),
+    );
+    await waitFor(() => expect(getCount).toBe(2));
+    expect(status).toHaveValue("reviewed");
+
+    serverAvailable = true;
+    dialog = await openConfirmation();
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: "Discard and reload" }),
+    );
+    await waitFor(() => {
+      expect(status).toHaveValue("in_progress");
+      expect(screen.getByTestId("annotation-annotation-1")).toHaveAttribute(
+        "x",
+        "45",
+      );
+      expect(
+        screen.queryByRole("button", { name: "Reload latest" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it.each([false, true])(
+    "waits for the accepted annotation revision before saving (independent edit: %s)",
+    async (independentEdit) => {
+      const revision = session.image.annotation_revision + 1;
+      const correction = {
+        ...session.annotations[0],
+        id: "corrected-annotation",
+        source_prediction_id: pendingProposal.id,
+        x_min: pendingProposal.x_min + 5,
+      };
+      const acceptedSession = {
+        ...session,
+        image: { ...session.image, annotation_revision: revision },
+        annotations: [...session.annotations, correction],
+      };
+      let releaseRefresh: (response: Response) => void = () => {};
+      const refresh = new Promise<Response>((resolve) => {
+        releaseRefresh = resolve;
+      });
+      let accepted = false;
+      let refreshing = false;
+      const savePayloads: Array<{
+        base_revision: number;
+        annotation_status: string;
+        annotations: Array<{ id: string }>;
+      }> = [];
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async (input, init) => {
+          const url = String(input);
+          if (url.endsWith(`/images/${session.image.id}/annotations`)) {
+            if (init?.method === "PUT") {
+              const payload = JSON.parse(String(init.body));
+              savePayloads.push(payload);
+              if (payload.base_revision !== revision || independentEdit) {
+                return jsonResponse(
+                  { detail: "Annotation revision conflict" },
+                  409,
+                );
+              }
+              return jsonResponse({
+                ...acceptedSession,
+                image: {
+                  ...acceptedSession.image,
+                  annotation_revision: revision + 1,
+                  annotation_status: "reviewed",
+                },
+              });
+            }
+            if (accepted) {
+              refreshing = true;
+              return refresh.then((response) => response.clone());
+            }
+            return jsonResponse(session);
+          }
+          if (
+            url.endsWith(`/prediction-proposals/${pendingProposal.id}/accept`)
+          ) {
+            accepted = true;
+            return jsonResponse({
+              proposal: { ...pendingProposal, review_status: "accepted" },
+              annotation: correction,
+            });
+          }
+          if (
+            url.includes(`/images/${session.image.id}/prediction-proposals`)
+          ) {
+            return jsonResponse({
+              items: accepted ? [] : [pendingProposal],
+              counts: { pending: accepted ? 0 : 1 },
+            });
+          }
+          if (url.endsWith("/class-visibility"))
+            return jsonResponse(buildVisibilityBundle());
+          return jsonResponse([]);
+        });
+
+      renderEditor();
+      const status = await screen.findByLabelText("Annotation status");
+      await userEvent.click(
+        await screen.findByTestId("prediction-row-proposal-1"),
+      );
+      await userEvent.click(
+        screen.getByRole("button", { name: "Edit geometry" }),
+      );
+      fireEvent.change(screen.getByLabelText("X Min"), {
+        target: { value: correction.x_min },
+      });
+      await userEvent.click(
+        screen.getByRole("button", { name: "Accept reviewed result" }),
+      );
+      await waitFor(() => expect(refreshing).toBe(true));
+      expect(status).toBeDisabled();
+      expect(savePayloads).toEqual([]);
+
+      await act(async () => releaseRefresh(jsonResponse(acceptedSession)));
+      await waitFor(() => expect(status).toBeEnabled());
+      await userEvent.selectOptions(status, "reviewed");
+      await userEvent.click(screen.getByRole("button", { name: "Save now" }));
+
+      await waitFor(() => expect(savePayloads).toHaveLength(1));
+      expect(savePayloads[0]).toMatchObject({
+        base_revision: revision,
+        annotation_status: "reviewed",
+      });
+      expect(savePayloads[0]?.annotations.map(({ id }) => id)).toContain(
+        correction.id,
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("annotation-save-state")).toHaveTextContent(
+          independentEdit ? "Annotation revision conflict" : "Saved",
+        ),
+      );
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `/prediction-proposals/${pendingProposal.id}/accept`,
+        ),
+        expect.objectContaining({
+          method: "POST",
+          body: expect.stringContaining(`"x_min":${correction.x_min}`),
+        }),
+      );
+    },
+  );
 
   it("sends a selected prediction proposal through Prompt Assist and accepts the mask", async () => {
     let proposalAccepted = false;
@@ -1820,6 +2135,7 @@ describe("AnnotationEditor", () => {
     await waitFor(() => {
       const cached = queryClient.getQueryData<AnnotationSession>([
         "annotation-session",
+        project.id,
         session.image.id,
       ]);
       expect(cached?.image.annotation_revision).toBe(3);
@@ -2108,6 +2424,13 @@ describe("AnnotationEditor", () => {
         return jsonResponse(session);
       if (url.includes(`/projects/${project.id}/models?purpose=detector`)) {
         return jsonResponse([
+          {
+            id: "historic-pose",
+            display_name: "Historical pose",
+            provider_name: "sleap_nn",
+            task: "pose",
+            metadata_json: { active_for_predictions: true },
+          },
           {
             id: "detector-best",
             project_id: project.id,

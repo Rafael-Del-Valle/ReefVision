@@ -1,4 +1,23 @@
 :root {
+  --rv-font: "Segoe UI", system-ui, sans-serif;
+  --rv-bg: #101820;
+  --rv-background: var(--rv-bg);
+  --rv-bg-raised: #16232d;
+  --rv-panel: #192630;
+  --rv-panel-soft: #1e2e39;
+  --rv-border: #384852;
+  --rv-border-strong: #58717a;
+  --rv-accent: #80dac5;
+  --rv-accent-strong: #97e7d2;
+  --rv-text: #eef4f5;
+  --rv-muted: #a9b8c3;
+  --rv-muted-strong: #c4cfd5;
+  --rv-focus: #99dbfa;
+  --rv-radius: 0.4rem;
+  --rv-shadow: 0 4px 16px #0003;
+  --rv-control-height: 2.15rem;
+  --rv-icon-size: 1.25rem;
+  font-family: var(--rv-font);
   --rv-space-1: 0.25rem;
   --rv-space-2: 0.5rem;
   --rv-space-3: 0.75rem;
@@ -7,8 +26,8 @@
   --rv-space-6: 2rem;
   --rv-space-7: 3rem;
   --rv-radius-sm: 0.5rem;
-  --rv-radius-md: 0.75rem;
-  --rv-radius-lg: 1rem;
+  --rv-radius-md: 0.5rem;
+  --rv-radius-lg: 0.65rem;
   --rv-danger: #ff8f87;
   --rv-warning: #f3c96b;
   --rv-success: #72dbc9;

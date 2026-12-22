@@ -40,18 +40,32 @@ async function waitForApiHealth(apiBaseUrl: string, timeoutMs = 15_000) {
   let lastError: Error | null = null;
 
   while (Date.now() < deadline) {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(
+      () => controller.abort(),
+      Math.min(2_000, deadline - Date.now()),
+    );
     try {
-      const response = await fetch(`${apiBaseUrl}/health`);
+      const response = await fetch(`${apiBaseUrl}/health`, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
       if (response.ok) {
         return;
       }
       lastError = new Error(
         `ReefVision desktop API health check returned HTTP ${response.status} during startup.`,
       );
-    } catch (error) {
+    } catch {
       lastError = desktopStartupError(apiBaseUrl);
+    } finally {
+      window.clearTimeout(timeout);
     }
-    await new Promise((resolve) => window.setTimeout(resolve, 250));
+    const remaining = deadline - Date.now();
+    if (remaining > 0)
+      await new Promise((resolve) =>
+        window.setTimeout(resolve, Math.min(250, remaining)),
+      );
   }
 
   throw lastError ?? desktopStartupError(apiBaseUrl);

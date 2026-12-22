@@ -21,11 +21,16 @@ from reefvision.db.models import (
 from reefvision.domain.errors import ConflictError, NotFoundError, ValidationError
 from reefvision.domain.learning_evaluation import DetectionMetrics, ScoredBox, detection_metrics
 from reefvision.schemas.learning_evaluation import (
+    CheckpointEvaluationSummary,
     LearningDeploymentResponse,
     LearningEvaluationRequest,
     LearningEvaluationResponse,
 )
-from reefvision.storage.learning_evaluation import verify_learning_content
+from reefvision.services.training_exposure import (
+    EXTERNAL_EXPOSURE_WARNING,
+    unknown_training_exposure,
+)
+from reefvision.storage.checkpoint_approvals import verified_registered_checkpoint
 
 
 def _now() -> datetime:
@@ -51,7 +56,10 @@ class LearningEvaluationService:
             raise NotFoundError("Project detector model not found")
         if model.task != "detect":
             raise ValidationError("Learning evaluation currently supports detection models only")
-        verify_learning_content(self.settings, model.managed_path, model.sha256)
+        try:
+            verified_registered_checkpoint(self.settings, model)
+        except ConflictError as exc:
+            raise ValidationError(str(exc)) from exc
         return model
 
     def _validate_lineage(
@@ -176,6 +184,14 @@ class LearningEvaluationService:
     def create(
         self, project_id: str, payload: LearningEvaluationRequest
     ) -> LearningEvaluationResponse:
+        if payload.external_incumbent_diagnostic and (
+            payload.split != "validation" or not payload.incumbent_model_id
+        ):
+            raise ValidationError(
+                "External-incumbent diagnostics require a paired validation split"
+            )
+        if payload.candidate_model_id == payload.incumbent_model_id:
+            raise ValidationError("Select distinct candidate and incumbent checkpoints")
         items = self._items(project_id, payload)
         candidate = self._model(project_id, payload.candidate_model_id)
         self._validate_lineage(
@@ -188,13 +204,16 @@ class LearningEvaluationService:
         incumbent = None
         if payload.incumbent_model_id:
             incumbent = self._model(project_id, payload.incumbent_model_id)
-            self._validate_lineage(
-                project_id,
-                incumbent,
-                payload.dataset_version_id,
-                items,
-                require_same_dataset=False,
-            )
+            if not payload.external_incumbent_diagnostic or incumbent.metadata_json.get(
+                "source_training_run_id"
+            ):
+                self._validate_lineage(
+                    project_id,
+                    incumbent,
+                    payload.dataset_version_id,
+                    items,
+                    require_same_dataset=False,
+                )
         image_ids = [item.image_id for item in items]
         candidate_job = self._inference_job(project_id, candidate, image_ids)
         incumbent_job = self._inference_job(project_id, incumbent, image_ids) if incumbent else None
@@ -209,6 +228,11 @@ class LearningEvaluationService:
             progress_total=2 if incumbent else 1,
             request_json={
                 **payload.model_dump(mode="json"),
+                "candidate_checksum": candidate.sha256,
+                "incumbent_checksum": incumbent.sha256 if incumbent else None,
+                "unknown_external_training_exposure": payload.external_incumbent_diagnostic
+                or unknown_training_exposure(self.session, candidate)
+                or (incumbent is not None and unknown_training_exposure(self.session, incumbent)),
                 "candidate_job_id": candidate_job.id,
                 "incumbent_job_id": incumbent_job.id if incumbent_job else None,
                 "image_ids": image_ids,
@@ -287,6 +311,16 @@ class LearningEvaluationService:
             self._metric(str(incumbent_job.id), truth, image_count) if incumbent_job else None
         )
         blockers: list[str] = []
+        if evaluation.request_json.get("unknown_external_training_exposure"):
+            blockers.append(EXTERNAL_EXPOSURE_WARNING)
+        for role in ("candidate", "incumbent"):
+            checksum = evaluation.request_json.get(role + "_checksum")
+            if checksum:
+                model = self._model(
+                    str(evaluation.project_id), evaluation.request_json[role + "_model_id"]
+                )
+                if model.sha256 != checksum:
+                    raise ConflictError("Evaluated checkpoint checksum changed during inference")
         if candidate.map50 < request.minimum_ap50:
             blockers.append(
                 f"Candidate AP50 {candidate.map50:.3f} is below {request.minimum_ap50:.3f}"
@@ -341,6 +375,40 @@ class LearningEvaluationService:
             self.session.refresh(evaluation)
         return self._response(evaluation)
 
+    def checkpoint_evaluations(
+        self, project_id: str, candidate_model_id: str, dataset_version_id: str
+    ) -> list[CheckpointEvaluationSummary]:
+        """Recover recent solo evaluations for one registration and immutable dataset."""
+        statement = (
+            select(Job)
+            .where(
+                Job.project_id == project_id,
+                Job.job_type.in_(("learning_evaluation", "segmentation_learning_evaluation")),
+                Job.request_json["candidate_model_id"].as_string() == candidate_model_id,
+                Job.request_json["dataset_version_id"].as_string() == dataset_version_id,
+                Job.request_json["incumbent_model_id"].as_string().is_(None),
+            )
+            .order_by(Job.created_at.desc(), Job.id.desc())
+            .limit(30)
+        )
+        history = []
+        for row in self.session.scalars(statement):
+            payload, result = row.request_json, row.result_json or {}
+            images = payload.get("heldout_image_ids", payload.get("image_ids"))
+            history.append(
+                CheckpointEvaluationSummary(
+                    id=row.id,
+                    status=row.status,
+                    split=payload["split"],
+                    created_at=row.created_at,
+                    image_count=len(images) if isinstance(images, list) else None,
+                    candidate_metrics=result.get("candidate_metrics"),
+                    blockers=result.get("blockers") or [],
+                    error_message=row.error_message,
+                )
+            )
+        return history
+
     def active_model_id(self, project_id: str) -> str | None:
         models = self.session.scalars(
             select(ModelRegistration).where(
@@ -363,6 +431,8 @@ class LearningEvaluationService:
             raise ConflictError("Only a completed, eligible evaluation can be promoted")
         evaluation = self.session.get(Job, evaluation_id)
         assert evaluation is not None
+        if evaluation.request_json.get("unknown_external_training_exposure"):
+            raise ConflictError(EXTERNAL_EXPOSURE_WARNING)
         candidate_id = str(evaluation.request_json["candidate_model_id"])
         previous_id = self.active_model_id(project_id)
         for model in self.session.scalars(

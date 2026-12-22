@@ -2,20 +2,18 @@ from __future__ import annotations
 
 import io
 import json
-import math
 import zipfile
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, ClassVar, cast
+from typing import cast
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 import reefvision.jobs.video_tracking as tracking_job_module
 import reefvision.ml.provider_hub as provider_hub_module
-import reefvision.ml.video_tracking as video_tracking_module
-from reefvision.db.models import ModelRegistration
+from reefvision.db.models import Job, ModelRegistration, WorkflowArtifact
 from reefvision.domain.errors import ValidationError
 from reefvision.jobs.video_tracking import _keyframes
 from reefvision.ml.provider_adapters.ultralytics_multitask import (
@@ -25,19 +23,19 @@ from reefvision.ml.sleap_nn_provider import (
     SLEAP_BUNDLE_FORMAT,
     SLEAP_BUNDLE_MANIFEST,
     SLEAP_NN_SUPPORTED_VERSION,
-    SleapNNPoseRegistrationProvider,
-    read_sleap_nn_bundle_manifest,
 )
 from reefvision.ml.video_tracking import (
-    SleapNNVideoTrackingProvider,
     TrackObservation,
     VideoTrackingCancellationCheck,
     VideoTrackingProgress,
     VideoTrackingProgressCallback,
 )
 from reefvision.services import video_assets as video_assets_module
+from reefvision.services.workflow_pose import execute_pose_inference_adapter
+from reefvision.storage.models import hash_model_file
 from reefvision.storage.projects import resolve_managed_project_path
 from reefvision.tests.test_annotations import create_project
+from reefvision.tests.test_model_inference import approve_generated_checkpoint
 
 
 def _sleap_bundle(
@@ -67,188 +65,6 @@ def _sleap_bundle(
         archive.writestr("bottomup/training_config.yaml", "model: {}\n")
         archive.writestr("bottomup/best.ckpt", b"checkpoint")
     return bundle
-
-
-def test_sleap_bundle_registration_preserves_canonical_landmark_order(
-    tmp_path: Path,
-) -> None:
-    bundle = _sleap_bundle(tmp_path)
-
-    manifest = read_sleap_nn_bundle_manifest(bundle)
-    metadata = SleapNNPoseRegistrationProvider().inspect_model(bundle)
-
-    assert manifest.class_name == "jellyfish"
-    assert manifest.model_paths == ("bottomup",)
-    assert manifest.landmark_labels == (
-        "bell_center",
-        "tentacle",
-        "tentacle",
-    )
-    assert metadata.task == "pose"
-    assert metadata.provider_name == "sleap_nn"
-    assert metadata.class_labels == ["jellyfish"]
-    assert metadata.metadata["pose_keypoint_shape"] == [3, 3]
-    assert metadata.metadata["pose_landmark_labels"] == [
-        "bell_center",
-        "tentacle",
-        "tentacle",
-    ]
-
-
-def test_sleap_bundle_rejects_unsafe_archive_paths(tmp_path: Path) -> None:
-    bundle = tmp_path / "unsafe.zip"
-    with zipfile.ZipFile(bundle, "w") as archive:
-        archive.writestr("../escape.txt", "unsafe")
-        archive.writestr(
-            SLEAP_BUNDLE_MANIFEST,
-            json.dumps(
-                {
-                    "format": SLEAP_BUNDLE_FORMAT,
-                    "provider_id": "sleap_nn",
-                    "provider_version": SLEAP_NN_SUPPORTED_VERSION,
-                    "class_name": "jellyfish",
-                    "instance_mode": "single",
-                    "model_paths": ["model"],
-                    "landmark_labels": ["bell_center"],
-                }
-            ),
-        )
-        archive.writestr("model/training_config.yaml", "model: {}\n")
-        archive.writestr("model/best.ckpt", b"checkpoint")
-
-    with pytest.raises(ValidationError, match="unsafe archive path"):
-        read_sleap_nn_bundle_manifest(bundle)
-
-
-class _FakeArray:
-    def __init__(self, rows: list[list[float]]) -> None:
-        self.rows = rows
-
-    def tolist(self) -> list[list[float]]:
-        return self.rows
-
-
-class _FakeInstance:
-    def __init__(
-        self,
-        rows: list[list[float]],
-        *,
-        track_name: str,
-        score: float,
-    ) -> None:
-        self._rows = rows
-        self.track = SimpleNamespace(name=track_name)
-        self.score = score
-
-    def numpy(self, *, scores: bool = False) -> _FakeArray:
-        assert scores is True
-        return _FakeArray(self._rows)
-
-
-class _FakePredictor:
-    calls: ClassVar[list[dict[str, Any]]] = []
-
-    @classmethod
-    def from_model_paths(
-        cls,
-        model_paths: list[str],
-        **kwargs: Any,
-    ) -> _FakePredictor:
-        cls.calls.append(
-            {
-                "model_paths": model_paths,
-                **kwargs,
-            }
-        )
-        return cls()
-
-    def predict(self, source: str) -> SimpleNamespace:
-        assert source.endswith("source.mp4")
-        return SimpleNamespace(
-            labeled_frames=[
-                SimpleNamespace(
-                    frame_idx=0,
-                    instances=[
-                        _FakeInstance(
-                            [
-                                [10.0, 20.0, 0.9],
-                                [math.nan, math.nan, 0.0],
-                                [30.0, 40.0, 0.8],
-                            ],
-                            track_name="animal-a",
-                            score=0.87,
-                        )
-                    ],
-                ),
-                SimpleNamespace(
-                    frame_idx=1,
-                    instances=[
-                        _FakeInstance(
-                            [
-                                [11.0, 20.0, 0.91],
-                                [15.0, 30.0, 0.7],
-                                [31.0, 40.0, 0.82],
-                            ],
-                            track_name="animal-a",
-                            score=0.88,
-                        )
-                    ],
-                ),
-            ]
-        )
-
-
-class _FakeTrackerConfig:
-    def __init__(self, **kwargs: Any) -> None:
-        self.kwargs = kwargs
-
-
-def test_sleap_video_pose_normalizes_to_track_observations(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bundle = _sleap_bundle(tmp_path)
-    video = tmp_path / "source.mp4"
-    video.write_bytes(b"video")
-    _FakePredictor.calls.clear()
-    monkeypatch.setattr(
-        video_tracking_module,
-        "sleap_predictor_types",
-        lambda: (_FakePredictor, _FakeTrackerConfig),
-    )
-
-    provider = SleapNNVideoTrackingProvider()
-    observations = provider.track(
-        bundle,
-        video,
-        tracker="ignored-by-sleap",
-        confidence=0.25,
-        iou=0.5,
-        device="cpu",
-        link_detections=True,
-    )
-
-    assert (
-        provider.resolve_tracker_name(
-            "bytetrack.yaml",
-            link_detections=True,
-        )
-        == "sleap_nn:fixed_window:oks:hungarian"
-    )
-    assert len(observations) == 2
-    assert {item.provider_track_id for item in observations} == {1}
-    assert observations[0].class_name == "jellyfish"
-    assert observations[0].keypoints == (
-        (10.0, 20.0, 0.9),
-        (0.0, 0.0, 0.0),
-        (30.0, 40.0, 0.8),
-    )
-    assert observations[0].bbox == pytest.approx((9.0, 19.0, 22.0, 22.0))
-    assert _FakePredictor.calls[0]["peak_threshold"] == 0.25
-    assert isinstance(
-        _FakePredictor.calls[0]["tracker_config"],
-        _FakeTrackerConfig,
-    )
 
 
 def test_pose_keyframes_emit_repeated_labels_and_absent_landmarks() -> None:
@@ -313,121 +129,58 @@ def test_pose_keyframes_emit_repeated_labels_and_absent_landmarks() -> None:
     ]
 
 
+def test_pose_keyframes_emit_stable_ids_from_bound_custom_anatomy() -> None:
+    observation = TrackObservation(
+        frame=4,
+        provider_track_id=2,
+        class_name="jellyfish",
+        confidence=0.9,
+        bbox=(1.0, 2.0, 30.0, 40.0),
+        keypoints=((5.0, 6.0, 0.95), (9.0, 10.0, 0.75)),
+    )
+    schema: dict[str, object] = {
+        "expanded_labels": ["Tentacle", "Tentacle"],
+        "landmarks": [
+            {"id": "tentacle_right", "name": "Tentacle"},
+            {"id": "tentacle_left", "name": "Tentacle"},
+        ],
+    }
+
+    keyframe = _keyframes([observation], schema)[0]
+
+    assert [item["landmark_id"] for item in keyframe["pose_observations"]] == [
+        "tentacle_right",
+        "tentacle_left",
+    ]
+
+
 def test_ultralytics_multitask_adapter_declares_pose_support() -> None:
     provider = UltralyticsMultitaskProvider()
 
     assert "pose" in provider.supported_tasks
 
 
-def test_provider_catalog_exposes_optional_sleap_pose_backend(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        provider_hub_module,
-        "sleap_nn_runtime_status",
-        lambda: {
-            "ready": False,
-            "sleap_nn_version": None,
-            "sleap_io_version": None,
-            "issues": [
-                "sleap-nn 0.3.3 is required (found missing)",
-                "sleap-io 0.9.2 is required (found missing)",
-            ],
-        },
-    )
+def test_provider_catalog_preserves_retired_sleap_metadata() -> None:
     descriptor = provider_hub_module._sleap_nn_descriptor()
 
     assert descriptor.provider_id == "sleap_nn"
-    assert descriptor.supported_tasks == ("pose",)
-    assert descriptor.registerable is True
-    assert descriptor.availability_status == "dependency_missing"
-    assert descriptor.video_support is True
-    assert descriptor.required_model_files == (".zip",)
+    assert descriptor.supported_tasks == ()
+    assert descriptor.registerable is False
+    assert descriptor.availability_status == "retired_license_audit"
+    assert descriptor.video_support is False
+    assert descriptor.required_model_files == ()
 
 
-def test_provider_catalog_marks_incompatible_sleap_runtime(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        provider_hub_module,
-        "sleap_nn_runtime_status",
-        lambda: {
-            "ready": False,
-            "sleap_nn_version": "0.3.2",
-            "sleap_io_version": "0.9.2",
-            "issues": [
-                "sleap-nn 0.3.3 is required (found 0.3.2)",
-            ],
-        },
-    )
-
+def test_provider_catalog_retirement_is_independent_of_installed_runtime() -> None:
     descriptor = provider_hub_module._sleap_nn_descriptor()
 
-    assert descriptor.availability_status == "dependency_incompatible"
-    assert descriptor.availability_reason == ("sleap-nn 0.3.3 is required (found 0.3.2)")
-    assert descriptor.required_packages[0].status == "incompatible"
-    assert descriptor.required_packages[1].status == "ok"
+    assert descriptor.availability_status == "retired_license_audit"
+    assert "authoritative SLEAP-NN license resolution" in str(descriptor.availability_reason)
+    assert descriptor.required_packages[0].status == "retired_license_audit"
+    assert descriptor.required_packages[1].status == "neutral_nwb_only"
 
 
-def test_sleap_bundle_rejects_incompatible_provider_version(
-    tmp_path: Path,
-) -> None:
-    bundle = tmp_path / "wrong-version.zip"
-    with zipfile.ZipFile(bundle, "w") as archive:
-        archive.writestr(
-            SLEAP_BUNDLE_MANIFEST,
-            json.dumps(
-                {
-                    "format": SLEAP_BUNDLE_FORMAT,
-                    "provider_id": "sleap_nn",
-                    "provider_version": "0.3.2",
-                    "class_name": "jellyfish",
-                    "instance_mode": "single",
-                    "model_paths": ["model"],
-                    "landmark_labels": ["bell_center"],
-                }
-            ),
-        )
-        archive.writestr("model/training_config.yaml", "model: {}\n")
-        archive.writestr("model/best.ckpt", b"checkpoint")
-
-    with pytest.raises(ValidationError, match="provider_version"):
-        read_sleap_nn_bundle_manifest(bundle)
-
-
-def test_sleap_device_selection_is_strict_and_fails_closed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        SleapNNVideoTrackingProvider,
-        "_cuda_available",
-        staticmethod(lambda: True),
-    )
-
-    assert SleapNNVideoTrackingProvider._device("auto") == "cuda"
-    assert SleapNNVideoTrackingProvider._device("cpu") == "cpu"
-    assert SleapNNVideoTrackingProvider._device("gpu") == "cuda"
-    assert SleapNNVideoTrackingProvider._device("0") == "cuda:0"
-    assert SleapNNVideoTrackingProvider._device("cuda:01") == "cuda:1"
-
-    with pytest.raises(ValidationError, match="numeric device index"):
-        SleapNNVideoTrackingProvider._device("cuda:banana")
-    with pytest.raises(ValidationError, match="supports auto"):
-        SleapNNVideoTrackingProvider._device("mps")
-
-    monkeypatch.setattr(
-        SleapNNVideoTrackingProvider,
-        "_cuda_available",
-        staticmethod(lambda: False),
-    )
-    assert SleapNNVideoTrackingProvider._device("auto") == "cpu"
-    with pytest.raises(ValidationError, match="CUDA is not available"):
-        SleapNNVideoTrackingProvider._device("cuda")
-    with pytest.raises(ValidationError, match="CUDA is not available"):
-        SleapNNVideoTrackingProvider._device("1")
-
-
-def test_sleap_bundle_registers_without_optional_runtime(
+def test_sleap_bundle_registration_is_retired_without_mutating_project(
     client: TestClient,
     tmp_path: Path,
 ) -> None:
@@ -452,35 +205,13 @@ def test_sleap_bundle_registers_without_optional_runtime(
             },
         )
 
-    assert response.status_code == 200, response.text
-    model = response.json()
-    assert model["provider_name"] == "sleap_nn"
-    assert model["task"] == "pose"
-    assert model["framework"] == "sleap_nn"
-    assert model["class_map_json"]["mapping"][class_name] == str(project["label_classes"][0]["id"])
-    assert model["metadata_json"]["pose_keypoint_shape"] == [3, 3]
-    assert model["metadata_json"]["pose_landmark_labels"] == [
-        "bell_center",
-        "tentacle",
-        "tentacle",
-    ]
-
-    bound = client.put(
-        f"/api/v1/models/{model['id']}/pose-landmark-schema",
-        json={
-            "groups": [
-                {"name": "bell_center", "count": 1},
-                {"name": "tentacle", "count": 2},
-            ]
-        },
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == (
+        "retired pending an authoritative SLEAP-NN license resolution"
     )
-    assert bound.status_code == 200, bound.text
-    schema = bound.json()["metadata_json"]["pose_landmark_schema"]
-    assert schema["expanded_labels"] == [
-        "bell_center",
-        "tentacle",
-        "tentacle",
-    ]
+    models = client.get(f"/api/v1/projects/{project['id']}/models")
+    assert models.status_code == 200, models.text
+    assert models.json() == []
 
 
 def _fake_video_metadata(_path: Path) -> dict[str, float | int]:
@@ -611,7 +342,7 @@ def _pose_model(
                 display_name="Canonical pose",
                 source_filename="pose.pt",
                 managed_path=managed_relative,
-                sha256="d" * 64,
+                sha256=hash_model_file(managed_path)[0],
                 file_size_bytes=len(b"pose-checkpoint"),
                 framework="ultralytics",
                 task="pose",
@@ -626,6 +357,9 @@ def _pose_model(
             )
         )
         session.commit()
+    approve_generated_checkpoint(
+        client, str(project["id"]), model_id, hash_model_file(managed_path)[0]
+    )
 
     if with_schema:
         bound = client.put(
@@ -639,6 +373,52 @@ def _pose_model(
         )
         assert bound.status_code == 200, bound.text
     return model_id
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_retired_pose_video_never_creates_tracking_work(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, standalone: bool
+) -> None:
+    project = create_project(client, "Preserved video pose history")
+    project_id = str(project["id"])
+    video = _import_pose_video(client, project_id, monkeypatch)
+    app = cast(FastAPI, client.app)
+    model_id = _pose_model(client, project, app, with_schema=True)
+    with app.state.session_factory() as session:
+        model = session.get(ModelRegistration, model_id)
+        assert model is not None
+        model.provider_name = "sleap_nn"
+        model.provider_version = "0.3.3"
+        model.framework = "sleap_nn"
+        session.commit()
+
+    model_path = f"/api/v1/models/{model_id}"
+    historical_model = client.get(model_path).json()
+    if standalone:
+        result = client.post(
+            f"/api/v1/videos/{video['id']}/tracking-jobs",
+            json={"model_id": model_id, "tracking_mode": "auto", "device": "cpu"},
+        )
+        assert result.status_code == 400, (result.status_code, result.json().get("status"))
+        assert "retired" in result.json()["detail"]
+    else:
+        with (
+            app.state.session_factory() as session,
+            pytest.raises(ValidationError, match="retired"),
+        ):
+            execute_pose_inference_adapter(
+                session,
+                app.state.settings,
+                project_id,
+                {"device": "cpu"},
+                {
+                    "video": [WorkflowArtifact(payload_json={"video_id": video["id"]})],
+                    "model": [WorkflowArtifact(payload_json={"model_id": model_id})],
+                },
+            )
+    with app.state.session_factory() as session:
+        assert session.scalar(select(Job).where(Job.job_type == "video_tracking")) is None
+    assert client.get(model_path).json() == historical_model
 
 
 def test_pose_video_job_fails_closed_without_canonical_landmark_schema(

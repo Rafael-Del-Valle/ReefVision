@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-import shutil
 from importlib.resources import files
 from pathlib import Path
+from statistics import median_low
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -20,6 +20,7 @@ from reefvision.db.models import (
     TrainingDraft,
     TrainingRun,
 )
+from reefvision.db.models.project import utc_now
 from reefvision.domain.errors import NotFoundError, ValidationError
 from reefvision.ml.dependencies import configure_provider_runtime, provider_preflight, provider_spec
 from reefvision.ml.ultralytics_registry import (
@@ -56,6 +57,8 @@ from reefvision.services.model_catalog import ModelCatalogService
 from reefvision.snapshot_cache import get_cached_snapshot
 from reefvision.storage.datasets import canonical_json_sha256
 from reefvision.storage.projects import resolve_managed_project_path
+from reefvision.storage.training import free_training_space_gib
+from reefvision.storage.training_artifacts import readable_artifact_manifest
 
 TRAINABLE_PROVIDER_ID = "ultralytics"
 TRAINING_TASKS = ("detect",)
@@ -369,17 +372,6 @@ class TrainingService:
             if resolved_catalog_selection is not None
             else payload.architecture or ""
         )
-        if not architecture:
-            blockers.append("Choose a local Ultralytics architecture before launching training")
-        elif not _ultralytics_architecture_available(
-            architecture,
-            {item.architecture_id for item in self._cached_ultralytics_detect_architectures()},
-        ):
-            blockers.append(
-                "The selected architecture is not available in the installed pinned "
-                "Ultralytics package"
-            )
-
         if payload.precision not in TRAINING_PRECISIONS:
             blockers.append("Supported precision modes are fp32 and amp")
 
@@ -393,6 +385,7 @@ class TrainingService:
             if resolved_catalog_selection is not None
             else payload.initial_checkpoint_model_id
         )
+        blockers.extend(self._architecture_blockers(architecture, initial_checkpoint_source))
 
         if initial_checkpoint_source == "registered_model":
             if not initial_checkpoint_model_id:
@@ -401,7 +394,11 @@ class TrainingService:
                 )
             else:
                 model = self._model(initial_checkpoint_model_id)
-                if model.project_id != project.id or model.purpose != "detector":
+                if (
+                    model.project_id != project.id
+                    or model.purpose != "detector"
+                    or model.task != "detect"
+                ):
                     blockers.append(
                         "The selected checkpoint must be a detector model from the same project"
                     )
@@ -413,6 +410,7 @@ class TrainingService:
             blockers.append("Unsupported checkpoint source")
 
         training_config = self._merged_training_config(payload.training_config)
+        blockers.extend(self._optimizer_blockers(training_config))
         training_config["amp"] = payload.precision == "amp"
         try:
             validation = validate_ultralytics_training_configuration(
@@ -604,7 +602,7 @@ class TrainingService:
 
     def artifact_file(self, run_id: str, artifact_index: int) -> Path:
         run = self._run(run_id)
-        artifacts = run.artifact_manifest_json.get("artifacts", [])
+        artifacts = readable_artifact_manifest(self.settings, run).get("artifacts", [])
         if (
             not isinstance(artifacts, list)
             or artifact_index < 0
@@ -623,14 +621,13 @@ class TrainingService:
         run = self._run(run_id)
         if run.job_id is None:
             raise ValidationError("This training run is not attached to a background job")
-        job = self.jobs.get(run.job_id)
+        job = self.jobs.get_for_update(run.job_id)
         if job is None:
             raise ValidationError("The background job for this training run no longer exists")
         if job.status == "queued":
-            job.status = "cancelled"
-            run.status = "cancelled"
-            run.stage = "cancelled"
-            run.completed_at = run.updated_at
+            job.status = run.status = run.stage = "cancelled"
+            job.completed_at = run.completed_at = utc_now()
+            job.result_json = {**(job.result_json or {}), "stage": "cancelled"}
         elif job.status == "running":
             job.status = "cancel_requested"
             run.status = "cancel_requested"
@@ -712,6 +709,7 @@ class TrainingService:
             id=run.id,
             project_id=run.project_id,
             draft_id=run.draft_id,
+            registered_model_id=run.registered_model_id,
             dataset_version_id=run.dataset_version_id,
             dataset_manifest_sha256=run.dataset_manifest_sha256,
             split_manifest_sha256=run.split_manifest_sha256,
@@ -745,7 +743,7 @@ class TrainingService:
             metrics=dict(run.metrics_json),
             metrics_history=dict(run.metrics_history_json),
             warnings=list(run.warnings_json),
-            artifact_manifest=dict(run.artifact_manifest_json),
+            artifact_manifest=readable_artifact_manifest(self.settings, run),
             logs_path=run.logs_path,
             result_checkpoint_path=run.result_checkpoint_path,
             job_id=run.job_id,
@@ -836,7 +834,11 @@ class TrainingService:
         groups = {item.group_key for item in resolved_items if item.group_key}
         for item in resolved_items:
             split_counts[item.split] = split_counts.get(item.split, 0) + 1
+        training_edges = [
+            max(item.width_px, item.height_px) for item in resolved_items if item.split == "train"
+        ]
         return TrainingDatasetSummaryResponse(
+            training_long_edge_median_px=median_low(training_edges) if training_edges else None,
             dataset_version_id=version.id,
             dataset_manifest_sha256=version.manifest_sha256,
             split_manifest_sha256=self._split_manifest_sha(version, resolved_items),
@@ -875,6 +877,9 @@ class TrainingService:
             blockers.append("One or more source images appear in multiple dataset splits")
         if group_leak_count:
             blockers.append("One or more source groups appear in multiple dataset splits")
+        feedback_blocker = self.versions.feedback_training_blocker(version, resolved_items)
+        if feedback_blocker:
+            blockers.append(feedback_blocker)
         return TrainingLeakageAuditResponse(
             blocked=bool(blockers),
             warnings=[],
@@ -886,9 +891,7 @@ class TrainingService:
     def _resource_snapshot(self, requested_device: str) -> dict[str, Any]:
         snapshot: dict[str, Any] = {
             "requested_device": requested_device,
-            "disk_free_gb": round(
-                shutil.disk_usage(self.settings.resolved_data_dir).free / (1024**3), 2
-            ),
+            "disk_free_gb": round(free_training_space_gib(self.settings.resolved_data_dir), 2),
         }
         try:
             import psutil
@@ -1051,6 +1054,14 @@ class TrainingService:
     def _merged_training_config(self, config: dict[str, Any]) -> dict[str, Any]:
         return {**DEFAULT_TRAINING_CONFIG, **(config or {})}
 
+    def _optimizer_blockers(self, config: dict[str, Any]) -> list[str]:
+        if "lr0" in config and str(config.get("optimizer", "auto")).lower() == "auto":
+            return [
+                "Choose an explicit optimizer to set the initial learning rate (lr0), "
+                "or clear lr0 to use the automatic optimizer."
+            ]
+        return []
+
     def _merged_tuning_config(self, config: dict[str, Any]) -> dict[str, Any]:
         return {**DEFAULT_TUNING_CONFIG, **(config or {})}
 
@@ -1142,6 +1153,22 @@ class TrainingService:
             ttl_seconds=TRAINING_PROVIDER_ARCHITECTURE_TTL_SECONDS,
         ).value
 
+    def _architecture_blockers(self, architecture: str | None, checkpoint_source: str) -> list[str]:
+        if checkpoint_source == "registered_model":
+            # The verified checkpoint carries the network definition.
+            return []
+        if not architecture:
+            return ["Choose a local Ultralytics architecture before launching training"]
+        if not _ultralytics_architecture_available(
+            architecture,
+            {item.architecture_id for item in self._cached_ultralytics_detect_architectures()},
+        ):
+            return [
+                "The selected architecture is not available in the installed pinned "
+                "Ultralytics package"
+            ]
+        return []
+
     def _draft_validation_snapshot(
         self,
         project_id: str,
@@ -1169,16 +1196,10 @@ class TrainingService:
             blockers.append(
                 "Only the pinned Ultralytics provider is trainable in this foundation slice"
             )
-        if not draft.architecture:
-            blockers.append("Choose a local Ultralytics architecture before launching training")
-        elif not _ultralytics_architecture_available(
-            draft.architecture,
-            {item.architecture_id for item in self._cached_ultralytics_detect_architectures()},
-        ):
-            blockers.append(
-                "The selected architecture is not available in the installed pinned "
-                "Ultralytics package"
-            )
+        blockers.extend(
+            self._architecture_blockers(draft.architecture, draft.initial_checkpoint_source)
+        )
+        blockers.extend(self._optimizer_blockers(draft.training_config_json))
         if draft.precision not in TRAINING_PRECISIONS:
             blockers.append("Supported precision modes are fp32 and amp")
         if (

@@ -9,6 +9,7 @@ import json
 import math
 import zipfile
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,12 +39,53 @@ from reefvision.schemas.pose_training_datasets import (
 from reefvision.services.pose_interoperability import (
     PoseInteroperabilityService,
 )
+from reefvision.services.pose_schemas import skeleton_indices
 from reefvision.storage.datasets import canonical_json_sha256
 from reefvision.storage.projects import resolve_managed_project_path
 from reefvision.storage.results_packages import sha256_file
 
 EXPORT_MANIFEST_FILENAME = "reefvision-pose-training-export-manifest.json"
 EXPORT_SCHEMA_VERSION = "pose-training-external-export-0001"
+
+
+def _exported_frame_hashes(archive: zipfile.ZipFile) -> Iterator[tuple[bytes, str]]:
+    for member in archive.infolist():
+        path = member.filename.replace("\\", "/")
+        if path.startswith("images/train/") and path.endswith(".png"):
+            digest = hashlib.sha256()
+            with archive.open(member) as frame:
+                while chunk := frame.read(1024 * 1024):
+                    digest.update(chunk)
+            yield digest.digest(), path
+
+
+def _frame_separation_receipt(training_sha256: str, validation_sha256: str) -> dict[str, str]:
+    return {
+        "method": "exact-lossless-png-sha256-v1",
+        "training_export_sha256": training_sha256,
+        "validation_export_sha256": validation_sha256,
+    }
+
+
+def verify_pose_export_frame_separation(training: bytes, validation: bytes) -> dict[str, str]:
+    """Compare the lossless frames the trainers receive, independently of clip and frame IDs."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(training)) as archive:
+            training_frames = dict(_exported_frame_hashes(archive))
+        with zipfile.ZipFile(io.BytesIO(validation)) as archive:
+            for digest, validation_path in _exported_frame_hashes(archive):
+                if training_path := training_frames.get(digest):
+                    raise ValidationError(
+                        f"Validation image {validation_path} is identical to frozen frame "
+                        f"{training_path} in training. Select a holdout without repeated frames."
+                    )
+    except zipfile.BadZipFile as exc:
+        raise ValidationError(
+            "The frozen pose export could not be read for split validation"
+        ) from exc
+    return _frame_separation_receipt(
+        hashlib.sha256(training).hexdigest(), hashlib.sha256(validation).hexdigest()
+    )
 
 
 @dataclass(frozen=True)
@@ -74,6 +116,25 @@ class PoseTrainingExportService:
     ) -> None:
         self.session = session
         self.settings = settings
+
+    def verify_completed_frame_separation(
+        self, training_id: str, validation_id: str, manifest: dict[str, Any]
+    ) -> None:
+        """Older completed jobs have no worker receipt. Recheck their frozen sources on reuse."""
+        training_sha = manifest.get("training_export_bundle_sha256")
+        validation_sha = manifest.get("validation_export_bundle_sha256")
+        if (
+            isinstance(training_sha, str)
+            and len(training_sha) == 64
+            and isinstance(validation_sha, str)
+            and len(validation_sha) == 64
+            and manifest.get("frame_content_separation")
+            == _frame_separation_receipt(training_sha, validation_sha)
+        ):
+            return
+        training = self.export(training_id, "ultralytics_pose")
+        validation = self.export(validation_id, "ultralytics_pose")
+        verify_pose_export_frame_separation(training.content, validation.content)
 
     def _dataset(
         self,
@@ -172,6 +233,11 @@ class PoseTrainingExportService:
                 "keypoint_count": revision.keypoint_count,
                 "allows_repeated_labels": (revision.allows_repeated_labels),
                 "content_hash": revision.content_hash,
+                **(
+                    {"definition": dict(revision.definition_json)}
+                    if revision.definition_json is not None
+                    else {}
+                ),
             },
         )
 
@@ -714,26 +780,6 @@ class PoseTrainingExportService:
                 ],
             }
 
-        if export_format == "slp":
-            return {
-                "lossy_native_artifact": True,
-                "preserved_natively": [
-                    "source video/frame index",
-                    "landmark coordinates",
-                    "landmark visibility",
-                    "track grouping",
-                    "stable unique landmark names",
-                ],
-                "transformed": [
-                    ("repeated semantic landmarks use stable unique SLEAP node names"),
-                ],
-                "manifest_only": [
-                    *common_manifest_only,
-                    "original repeated semantic label mapping",
-                    "full frozen canonical pose JSON",
-                ],
-            }
-
         return {
             "lossy_native_artifact": True,
             "preserved_natively": [
@@ -809,7 +855,17 @@ class PoseTrainingExportService:
                 "width_px": video.width_px,
                 "height_px": video.height_px,
                 "frame_count": video.frame_count,
-                "fps": video.fps,
+                **(
+                    {
+                        "media_kind": "still_image",
+                        "fps": None,
+                        "pose_still_source": items[0].acquisition_provenance_json[
+                            "pose_still_source"
+                        ],
+                    }
+                    if items[0].acquisition_provenance_json.get("pose_still_source")
+                    else {"fps": video.fps}
+                ),
             },
             "pose_schema": {
                 **schema.metadata,
@@ -878,13 +934,14 @@ class PoseTrainingExportService:
             for frame in frames
         ]
 
+        edges = skeleton_indices(schema.metadata, schema.expanded_labels)
         categories = [
             {
                 "id": (int(cast(Any, item["class_index"])) + 1),
                 "name": str(item["display_name"]),
                 "supercategory": "pose",
                 "keypoints": list(schema.external_node_names),
-                "skeleton": [],
+                "skeleton": [[a + 1, b + 1] for a, b in edges],
             }
             for item in class_mapping
         ]
@@ -982,7 +1039,7 @@ class PoseTrainingExportService:
             raise ValidationError(
                 "DeepLabCut CSV training export cannot "
                 "silently flatten multiple individuals in "
-                "the same image. Use SLEAP, COCO, or "
+                "the same image. Use COCO or "
                 "Ultralytics pose for multi-instance data."
             )
 
@@ -1151,6 +1208,10 @@ class PoseTrainingExportService:
         for name in schema.external_node_names:
             yaml_lines.append("  - " + json.dumps(name))
 
+        edges = skeleton_indices(schema.metadata, schema.expanded_labels)
+        if edges:
+            yaml_lines.append("reefvision_skeleton_edges: " + json.dumps(edges))
+
         files["data.yaml"] = ("\n".join(yaml_lines) + "\n").encode("utf-8")
 
         return files
@@ -1246,45 +1307,19 @@ class PoseTrainingExportService:
 
             external_track = tracks[item.video_track_id]
 
-            instance: Any | None = None
-
-            if export_format == "slp":
-                user_instance = getattr(
-                    sio,
-                    "Instance",
-                    None,
-                )
-
-                if user_instance is not None and hasattr(
-                    user_instance,
-                    "from_numpy",
-                ):
-                    try:
-                        instance = user_instance.from_numpy(
-                            points,
-                            skeleton=skeleton,
-                            track=external_track,
-                        )
-                    except (
-                        TypeError,
-                        ValueError,
-                    ):
-                        instance = None
-
-            if instance is None:
-                instance = sio.PredictedInstance.from_numpy(
-                    points,
-                    skeleton=skeleton,
-                    point_scores=scores,
-                    score=float(
-                        cast(
-                            Any,
-                            dict(item.canonical_pose_json or {}).get("confidence") or 1.0,
-                        )
-                    ),
-                    track=external_track,
-                    tracking_score=None,
-                )
+            instance = sio.PredictedInstance.from_numpy(
+                points,
+                skeleton=skeleton,
+                point_scores=scores,
+                score=float(
+                    cast(
+                        Any,
+                        dict(item.canonical_pose_json or {}).get("confidence") or 1.0,
+                    )
+                ),
+                track=external_track,
+                tracking_score=None,
+            )
 
             raw_points = getattr(
                 instance,
@@ -1338,7 +1373,7 @@ class PoseTrainingExportService:
             labels,
         )
 
-    def _slp_or_nwb(
+    def _nwb(
         self,
         *,
         export_format: PoseTrainingExportFormat,
@@ -1359,21 +1394,6 @@ class PoseTrainingExportService:
 
         with TemporaryDirectory(prefix="reefvision-pose-training-export-") as temp:
             root = Path(temp)
-
-            if export_format == "slp":
-                output = root / "dataset.pose.slp"
-
-                sio.save_slp(
-                    labels,
-                    str(output),
-                    embed="all",
-                    verbose=False,
-                )
-
-                return (
-                    "dataset.pose.slp",
-                    output.read_bytes(),
-                )
 
             output = root / "dataset.pose.nwb"
 
@@ -1427,7 +1447,6 @@ class PoseTrainingExportService:
         export_format: PoseTrainingExportFormat,
     ) -> PoseTrainingExportArtifact:
         if export_format not in {
-            "slp",
             "nwb",
             "coco",
             "dlc_csv",
@@ -1438,6 +1457,12 @@ class PoseTrainingExportService:
         dataset = self._dataset(dataset_id)
         items = self._items(dataset)
         schema = self._schema(dataset)
+
+        if export_format == "nwb" and items[0].acquisition_provenance_json.get("pose_still_source"):
+            raise ValidationError(
+                "NWB time-series export requires measured video timing. Export this still "
+                "as COCO, DLC CSV or Ultralytics Pose."
+            )
 
         (
             video,
@@ -1498,7 +1523,7 @@ class PoseTrainingExportService:
             )
 
         else:
-            name, content = self._slp_or_nwb(
+            name, content = self._nwb(
                 export_format=export_format,
                 items=items,
                 schema=schema,

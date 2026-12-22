@@ -1,6 +1,7 @@
 """Project and label-class endpoints."""
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
@@ -15,11 +16,14 @@ from reefvision.schemas.projects import (
     LabelClassUpdate,
     LabelClassUsageResponse,
     ProjectCreate,
+    ProjectOverviewResponse,
     ProjectResponse,
     ProjectSummaryResponse,
     ProjectUpdate,
 )
+from reefvision.schemas.study_progress import StudyIntent, StudyProgress, StudyTask
 from reefvision.services.projects import ProjectService
+from reefvision.services.study_progress import read_study_progress
 
 router = APIRouter(tags=["projects"])
 DbSession = Annotated[Session, Depends(get_db_session)]
@@ -57,6 +61,32 @@ def list_project_summaries(
 @router.get("/projects/{project_id}", response_model=ProjectResponse)
 def get_project(project_id: str, request: Request, session: DbSession) -> ProjectResponse:
     return ProjectResponse.model_validate(service(request, session).get_project(project_id))
+
+
+@router.get("/projects/{project_id}/overview")
+def get_overview(project_id: UUID, request: Request, session: DbSession) -> ProjectOverviewResponse:
+    return service(request, session).overview(str(project_id))
+
+
+@router.get("/projects/{project_id}/study-progress")
+def study_progress(
+    project_id: UUID,
+    request: Request,
+    session: DbSession,
+    task: StudyTask,
+    intent: StudyIntent,
+    dataset_id: UUID | None = None,
+    model_id: UUID | None = None,
+) -> StudyProgress:
+    service(request, session).get_project(str(project_id))
+    return read_study_progress(
+        session,
+        str(project_id),
+        task,
+        intent,
+        str(dataset_id) if dataset_id else None,
+        str(model_id) if model_id else None,
+    )
 
 
 @router.patch("/projects/{project_id}", response_model=ProjectResponse)

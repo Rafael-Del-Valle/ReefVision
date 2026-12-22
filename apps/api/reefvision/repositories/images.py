@@ -148,8 +148,9 @@ class ImageRepository:
         if group_key:
             filters.append(ImageAsset.group_key.ilike(f"%{group_key}%"))
 
-        count_statement = select(func.count(ImageAsset.id)).where(*filters)
-        total = int(self.session.scalar(count_statement) or 0)
+        # Most filename lookups fit on one page. A lookahead avoids scanning the
+        # same substring matches twice while preserving totals for broad searches.
+        lookahead = bool(filename) and page == 1
         box_count_subquery = (
             select(func.count(Annotation.id))
             .where(Annotation.image_id == ImageAsset.id, Annotation.deleted_at.is_(None))
@@ -193,7 +194,11 @@ class ImageRepository:
             )
 
         statement = (
-            select(ImageAsset)
+            select(
+                ImageAsset,
+                ImageAsset.metadata_json["mpo"]["auxiliary_frame_count"].as_integer(),
+                annotation_count_expression.label("annotation_count"),
+            )
             .options(
                 load_only(
                     ImageAsset.id,
@@ -212,35 +217,17 @@ class ImageRepository:
             .where(*filters)
             .order_by(*ordering)
             .offset((page - 1) * page_size)
-            .limit(page_size)
+            .limit(page_size + int(lookahead))
         )
-        page_items = list(self.session.scalars(statement))
-        if not page_items:
-            return [], total
-
-        page_ids = [item.id for item in page_items]
-        annotation_counts: dict[str, int] = {image_id: 0 for image_id in page_ids}
-        for image_id, count in self.session.execute(
-            select(Annotation.image_id, func.count(Annotation.id))
-            .where(
-                Annotation.deleted_at.is_(None),
-                Annotation.image_id.in_(page_ids),
-            )
-            .group_by(Annotation.image_id)
-        ).all():
-            annotation_counts[image_id] += int(count or 0)
-        for image_id, count in self.session.execute(
-            select(MaskAnnotation.image_id, func.count(MaskAnnotation.id))
-            .where(
-                MaskAnnotation.deleted_at.is_(None),
-                MaskAnnotation.image_id.in_(page_ids),
-            )
-            .group_by(MaskAnnotation.image_id)
-        ).all():
-            annotation_counts[image_id] += int(count or 0)
-
-        items: list[ImageAsset] = []
-        for item in page_items:
-            item.__dict__["annotation_count"] = annotation_counts.get(item.id, 0)
-            items.append(item)
-        return items, total
+        page_items: list[ImageAsset] = []
+        for row in self.session.execute(statement):
+            asset, auxiliary_count = cast(ImageAsset, row[0]), row[1]
+            asset.__dict__["mpo_auxiliary_frame_count"] = auxiliary_count
+            asset.__dict__["annotation_count"] = int(row[2] or 0)
+            page_items.append(asset)
+        if lookahead and len(page_items) <= page_size:
+            total = len(page_items)
+        else:
+            total = int(self.session.scalar(select(func.count(ImageAsset.id)).where(*filters)) or 0)
+            page_items = page_items[:page_size]
+        return page_items, total

@@ -29,6 +29,7 @@ export interface DetachedInspectorSnapshot {
   activeClassCount: number;
   annotationType: string;
 
+  initialInferenceModelId?: string;
   inferenceSelectedImageIds: string[];
   focusedImageId: string | null;
   selectedReviewQueueId: string | null;

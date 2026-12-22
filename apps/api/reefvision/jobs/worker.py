@@ -6,10 +6,12 @@ import asyncio
 import logging
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from datetime import UTC, datetime
+from typing import cast
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from reefvision.config import Settings
@@ -17,22 +19,33 @@ from reefvision.db.models import (
     BackupRecord,
     ImageAsset,
     Job,
+    PoseEventDetectionRun,
+    PoseMeasurementRun,
     QualityControlRun,
     VideoAsset,
     WorkflowNodeRun,
     WorkflowRun,
 )
+from reefvision.db.models.job import LocalComputeLease
 from reefvision.jobs.backups import process_backup_job
 from reefvision.jobs.classification_inference import process_classification_inference_job
 from reefvision.jobs.classification_training import process_classification_training_job
+from reefvision.jobs.detector_training_process import isolated_fit_name, run_scheduled_fit
 from reefvision.jobs.diagnostics import process_diagnostics_job
 from reefvision.jobs.export import process_export_job
 from reefvision.jobs.inference import process_inference_job
 from reefvision.jobs.model_install import process_model_install_job
+from reefvision.jobs.pose_appearance import process_appearance
+from reefvision.jobs.pose_biological_measurement import process_pose_biological_measurement_job
+from reefvision.jobs.pose_evaluation import process_pose_evaluation_job
+from reefvision.jobs.pose_identity_tracking import process_pose_identity_tracking_job
 from reefvision.jobs.project_exchange import process_project_exchange_export_job
 from reefvision.jobs.quality_control import process_quality_control_job
-from reefvision.jobs.restores import process_restore_job
+from reefvision.jobs.reefpose_validation import process_reefpose_validation_job
+from reefvision.jobs.restores import process_restore_job, recover_cancel_requested_restore
 from reefvision.jobs.sam_image_proposals import process_sam_image_proposals_job
+from reefvision.jobs.spatial_source_parse_v14 import process_spatial_source_parse_job
+from reefvision.jobs.static_comparison import process_static_comparison_job
 from reefvision.jobs.training import recover_training_run
 from reefvision.jobs.training_dispatch import process_task_aware_training_job
 from reefvision.jobs.video import process_video_extract_job
@@ -41,22 +54,14 @@ from reefvision.jobs.video_metric_depth import process_video_metric_depth_job
 from reefvision.jobs.video_tracking import process_video_tracking_job
 from reefvision.jobs.workflow import process_workflow_run_job
 from reefvision.repositories.jobs import JobRepository
+from reefvision.services.compute_resources import Claim, claim_next, heartbeat, release
 from reefvision.services.sam2_install import process_sam2_install
 from reefvision.services.segmentation_evaluation_queue import SegmentationEvaluationQueueService
 from reefvision.storage.images import create_thumbnail
 from reefvision.storage.projects import resolve_managed_project_path
+from reefvision.storage.worker_lock import worker_leadership
 
 LOGGER = logging.getLogger("reefvision.worker")
-
-
-def _next_queued_job_identity(
-    factory: sessionmaker[Session],
-) -> tuple[str, str] | None:
-    with factory() as session:
-        job = JobRepository(session).next_queued()
-        if job is None:
-            return None
-        return job.id, job.job_type
 
 
 def _claim_isolated_job(
@@ -320,6 +325,9 @@ def recover_interrupted_jobs(
     settings: Settings | None = None,
 ) -> int:
     with factory() as session:
+        # The new leader holds the OS profile lock. No dispatch from the previous leader
+        # can still be running. Existing job-specific recovery preserves resumable outputs.
+        session.execute(delete(LocalComputeLease))
         interrupted_training_jobs = list(
             session.scalars(
                 select(Job).where(
@@ -332,9 +340,51 @@ def recover_interrupted_jobs(
         for job in interrupted_training_jobs:
             recover_training_run(session, settings, job)
         count += recover_interrupted_video_tracking_jobs(session)
+        if settings is not None:
+            cancelled_restores = session.scalars(
+                select(Job).where(Job.job_type == "restore", Job.status == "cancel_requested")
+            )
+            for restore in cancelled_restores:
+                recover_cancel_requested_restore(settings, restore)
+            session.flush()
         count += JobRepository(session).recover_interrupted_jobs()
 
         recovered_at = datetime.now(UTC)
+
+        for model in (PoseMeasurementRun, PoseEventDetectionRun):
+            analysis_runs = cast(
+                list[PoseMeasurementRun | PoseEventDetectionRun],
+                list(
+                    session.scalars(
+                        select(model).where(model.status.in_(("running", "cancel_requested")))
+                    )
+                ),
+            )
+            for analysis_run in analysis_runs:
+                source_job = (
+                    session.get(Job, analysis_run.source_job_id)
+                    if analysis_run.source_job_id is not None
+                    else None
+                )
+                if source_job is None:
+                    analysis_run.status = "failed"
+                    analysis_run.completed_at = recovered_at
+                    analysis_run.error_json = {
+                        "type": "InterruptedRun",
+                        "message": "Source job was unavailable during startup recovery",
+                    }
+                elif source_job.status == "cancelled":
+                    analysis_run.status = "cancelled"
+                    analysis_run.completed_at = recovered_at
+                    analysis_run.progress_json = {"stage": "cancelled"}
+                else:
+                    analysis_run.status = "queued"
+                    analysis_run.completed_at = None
+                    analysis_run.progress_json = {
+                        **dict(analysis_run.progress_json or {}),
+                        "stage": "queued",
+                        "recovery": "requeued_on_startup",
+                    }
 
         for qc_run in session.scalars(
             select(QualityControlRun).where(
@@ -659,13 +709,21 @@ def process_next_waiting_segmentation_evaluation(
 
 
 def process_next_thumbnail_job(settings: Settings, factory: sessionmaker[Session]) -> bool:
-    with factory() as session:
-        job = JobRepository(session).next_queued()
-        job_id = job.id if job is not None else None
-        job_type = job.job_type if job is not None else None
-    if job_id is None:
+    claim = claim_next(factory)
+    if claim is None:
         return process_next_waiting_segmentation_evaluation(settings, factory)
+    try:
+        return _dispatch_job(settings, factory, claim.job_id, claim.job_type)
+    finally:
+        release(factory, claim)
 
+
+def _dispatch_job(
+    settings: Settings,
+    factory: sessionmaker[Session],
+    job_id: str,
+    job_type: str,
+) -> bool:
     try:
         if job_type == "thumbnail":
             return process_thumbnail_job(settings, factory, job_id)
@@ -703,8 +761,34 @@ def process_next_thumbnail_job(settings: Settings, factory: sessionmaker[Session
             return process_video_metric_depth_job(settings, factory, job_id)
         if job_type == "project_exchange_export":
             return process_project_exchange_export_job(settings, factory, job_id)
+        if job_type == "spatial_source_parse":
+            return process_spatial_source_parse_job(settings, factory, job_id)
         if job_type == "workflow_run":
             return process_workflow_run_job(settings, factory, job_id)
+        if job_type == "pose_evaluation":
+            return process_pose_evaluation_job(settings, factory, job_id)
+        if job_type == "reefpose_validation":
+            return process_reefpose_validation_job(settings, factory, job_id)
+        if job_type == "static_comparison":
+            return process_static_comparison_job(settings, factory, job_id)
+        if job_type == "paired_model_comparison":
+            from reefvision.services.paired_models_v15 import process_comparison
+
+            return process_comparison(settings, factory, job_id)
+        if job_type == "domain_shift_analysis":
+            from reefvision.services.domain_shift_v18 import process_domain_shift
+
+            return process_domain_shift(settings, factory, job_id)
+        if job_type == "pose_appearance":
+            return process_appearance(settings, factory, job_id)
+        if job_type == "pose_identity_tracking":
+            return process_pose_identity_tracking_job(settings, factory, job_id)
+        if job_type == "temporal_reefpose":
+            from reefvision.jobs.temporal_reefpose import process_temporal_reefpose_job
+
+            return process_temporal_reefpose_job(settings, factory, job_id)
+        if job_type in {"pose_biological_measurement", "pose_biological_event_detection"}:
+            return process_pose_biological_measurement_job(settings, factory, job_id)
 
         message = f"Unsupported queued job type: {job_type}"
         _fail_job(factory, job_id, message)
@@ -842,45 +926,86 @@ async def process_isolated_annotated_video_export_job(
     return True
 
 
+async def _run_claim(
+    settings: Settings, factory: sessionmaker[Session], stop: asyncio.Event, claim: Claim
+) -> None:
+    try:
+        if claim.job_type == "video_tracking":
+            await process_isolated_video_tracking_job(settings, factory, claim.job_id, stop)
+        elif claim.job_type == "video_annotated_export":
+            await process_isolated_annotated_video_export_job(settings, factory, claim.job_id, stop)
+        elif claim.job_type == "training" and (
+            fit_name := await asyncio.to_thread(isolated_fit_name, factory, claim.job_id)
+        ):
+            await run_scheduled_fit(settings, factory, claim.job_id, stop, fit_name)
+        else:
+            await asyncio.to_thread(_dispatch_job, settings, factory, claim.job_id, claim.job_type)
+    except Exception:
+        LOGGER.exception("Dispatch failed for local job %s", claim.job_id)
+        await asyncio.to_thread(
+            _fail_job, factory, claim.job_id, "The local worker could not finish this job."
+        )
+    finally:
+        await asyncio.to_thread(release, factory, claim)
+
+
+async def _dispatch_available(
+    settings: Settings, factory: sessionmaker[Session], stop: asyncio.Event
+) -> None:
+    active: dict[asyncio.Task[None], Claim] = {}
+    last_heartbeat = time.monotonic()
+    await asyncio.to_thread(recover_interrupted_jobs, factory, settings)
+    stopping = asyncio.create_task(stop.wait())
+    try:
+        while not stop.is_set():
+            try:
+                for task in list(active):
+                    if task.done():
+                        active.pop(task)
+                        task.result()
+                if active and time.monotonic() - last_heartbeat >= 5:
+                    await asyncio.to_thread(heartbeat, factory, [c.token for c in active.values()])
+                    last_heartbeat = time.monotonic()
+                claim = await asyncio.to_thread(claim_next, factory)
+                if claim is not None:
+                    active[asyncio.create_task(_run_claim(settings, factory, stop, claim))] = claim
+                    continue
+                if not active and await asyncio.to_thread(
+                    process_next_waiting_segmentation_evaluation, settings, factory
+                ):
+                    continue
+            except Exception:
+                LOGGER.exception(
+                    "Background worker iteration failed",
+                    extra={
+                        "event_id": "background_worker_iteration_failure",
+                        "component": "worker",
+                    },
+                )
+            # Local completions release slots immediately. The poll still detects
+            # new work and resource changes made by other processes.
+            await asyncio.wait(
+                (stopping, *active),
+                timeout=settings.worker_poll_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+    finally:
+        stopping.cancel()
+        with suppress(asyncio.CancelledError):
+            await stopping
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
+
+
 async def thumbnail_worker_loop(
     settings: Settings,
     factory: sessionmaker[Session],
     stop_event: asyncio.Event,
 ) -> None:
-    recover_interrupted_jobs(factory, settings)
     while not stop_event.is_set():
-        try:
-            queued = _next_queued_job_identity(factory)
-
-            if queued is not None and queued[1] == "video_tracking":
-                processed = await process_isolated_video_tracking_job(
-                    settings,
-                    factory,
-                    queued[0],
-                    stop_event,
-                )
-            elif queued is not None and queued[1] == "video_annotated_export":
-                processed = await process_isolated_annotated_video_export_job(
-                    settings,
-                    factory,
-                    queued[0],
-                    stop_event,
-                )
-            else:
-                processed = await asyncio.to_thread(
-                    process_next_thumbnail_job,
-                    settings,
-                    factory,
-                )
-        except Exception:
-            LOGGER.exception(
-                "Background worker iteration failed",
-                extra={
-                    "event_id": "background_worker_iteration_failure",
-                    "component": "worker",
-                },
-            )
-            processed = False
-        if not processed:
-            with suppress(TimeoutError):
-                await asyncio.wait_for(stop_event.wait(), timeout=settings.worker_poll_seconds)
+        with worker_leadership(settings.resolved_data_dir) as leader:
+            if leader:
+                await _dispatch_available(settings, factory, stop_event)
+                return
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=settings.worker_poll_seconds)

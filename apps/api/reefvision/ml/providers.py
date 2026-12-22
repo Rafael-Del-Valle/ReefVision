@@ -4,20 +4,26 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from importlib import import_module
 from io import BytesIO
 from math import isfinite
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from PIL import Image
 
 from reefvision.domain.errors import ValidationError
+from reefvision.ml.cpu_inference import with_cpu_inference_fallback
 from reefvision.ml.dependencies import (
     configure_provider_runtime,
     provider_spec,
     require_provider_ready,
 )
+from reefvision.schemas.models import DetectionTiling
+
+if TYPE_CHECKING:
+    import torch
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,7 @@ class DetectionSettings:
     confidence_threshold: float
     iou_threshold: float
     device: str
+    tiling: DetectionTiling | None = None
 
 
 @dataclass(frozen=True)
@@ -53,11 +60,24 @@ class DetectionModelMetadata:
 
 
 @dataclass(frozen=True)
+class PoseKeypointPrediction:
+    landmark_id: str
+    name: str
+    occurrence_index: int
+    x: float
+    y: float
+    confidence: float
+    visibility_state: str
+
+
+@dataclass(frozen=True)
 class DetectionPrediction:
     label: str
     class_index: int | None
     confidence: float
     box: PixelBox
+    keypoints: tuple[PoseKeypointPrediction, ...] | None = None
+    pose_schema: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +199,14 @@ def resolve_torch_device(requested: str) -> str | int:
     raise ValidationError("Supported devices are auto, cpu, and cuda")
 
 
+def ultralytics_inference_device(requested: str) -> torch.device:
+    """Keep Ultralytics from rewriting GPU visibility for later workers in this process."""
+    import torch
+
+    resolved = resolve_torch_device(requested)
+    return torch.device("cuda", resolved) if isinstance(resolved, int) else torch.device(resolved)
+
+
 def mask_to_box(mask: Any) -> PixelBox:
     import numpy
 
@@ -270,7 +298,9 @@ class UltralyticsDetectionProvider:
         except Exception as exc:  # pragma: no cover - exercised only when dependency missing
             raise ValidationError(f"Ultralytics is unavailable: {exc}") from exc
 
-        model = YOLO(str(model_path))
+        return self._inspect_loaded_model(YOLO(str(model_path)))
+
+    def _inspect_loaded_model(self, model: Any) -> DetectionModelMetadata:
         task = str(getattr(model, "task", "detect") or "detect")
         if task not in {"detect", "segment", "pose"}:
             raise ValidationError(
@@ -329,23 +359,81 @@ class UltralyticsDetectionProvider:
     def predict(self, image_path: Path, settings: DetectionSettings) -> list[DetectionPrediction]:
         if self._model is None:
             raise ValidationError("The detector model is not loaded")
-        resolved_device = resolve_torch_device(settings.device)
-        results = self._model.predict(
-            str(image_path),
+        model = self._model
+        device = ultralytics_inference_device(settings.device)
+        if device.type == "cpu":
+            # Ultralytics 8.3.228 switches NMS implementations when torchvision
+            # first loads (e.g. during ONNX export). Use the pinned one from the start.
+            import_module("torchvision.ops")
+
+        options = dict(
             conf=settings.confidence_threshold,
             iou=settings.iou_threshold,
-            device=resolved_device,
+            device=device,
             verbose=False,
         )
+
+        def predict_batch(source: str | list[Image.Image], **kwargs: Any) -> Any:
+            if device.type != "cpu":
+                return model.predict(source, **options, **kwargs)
+            return with_cpu_inference_fallback(
+                lambda: model.predict(source, **options, **kwargs), "prediction"
+            )
+
+        if settings.tiling is None:
+            results = predict_batch(str(image_path))
+            return [item for result in results for item in self._result_predictions(result)]
+
+        from reefvision.ml.tiled_detection import merge_detections, tile_batches
+
+        tiling = settings.tiling
         predictions: list[DetectionPrediction] = []
-        for result in results:
-            boxes = getattr(result, "boxes", None)
-            if boxes is None:
-                continue
+        with Image.open(image_path) as source:
+            for windows in tile_batches(source.size, tiling):
+                crops = [source.crop(window).convert("RGB") for window in windows]
+                try:
+                    model_size = tiling.input_size or (crops[0].height, crops[0].width)
+                    results = predict_batch(crops, imgsz=model_size, rect=True)
+                    for (left, top, right, bottom), result in zip(windows, results, strict=True):
+                        for item in self._result_predictions(result):
+                            box = item.box
+                            ensure_finite_box(box)
+                            if not (
+                                0 <= box.x_min < box.x_max <= right - left
+                                and 0 <= box.y_min < box.y_max <= bottom - top
+                            ):
+                                raise ValidationError(
+                                    "Model prediction box extends outside its source tile"
+                                )
+                            if not isfinite(item.confidence) or not 0 <= item.confidence <= 1:
+                                raise ValidationError(
+                                    "Model prediction confidence must be between 0 and 1"
+                                )
+                            predictions.append(
+                                replace(
+                                    item,
+                                    box=PixelBox(
+                                        left + box.x_min,
+                                        top + box.y_min,
+                                        left + box.x_max,
+                                        top + box.y_max,
+                                    ),
+                                )
+                            )
+                finally:
+                    for crop in crops:
+                        crop.close()
+        return merge_detections(predictions, tiling.merge_iou)
+
+    def _result_predictions(self, result: Any) -> list[DetectionPrediction]:
+        predictions: list[DetectionPrediction] = []
+        boxes = getattr(result, "boxes", None)
+        if boxes is not None:
             xyxy = boxes.xyxy.tolist()
             confidences = boxes.conf.tolist()
             classes = boxes.cls.tolist()
             names = getattr(result, "names", None) or getattr(self._model, "names", None) or {}
+            shape = getattr(result, "orig_shape", None)
             for index, coords in enumerate(xyxy):
                 class_index = int(classes[index]) if index < len(classes) else None
                 label = (
@@ -355,6 +443,24 @@ class UltralyticsDetectionProvider:
                     if class_index is not None and class_index < len(names)
                     else str(class_index)
                 )
+                # Ultralytics clips padding-only proposals to a line on the source edge.
+                # Keep interior degeneracies and malformed rows for strict job validation.
+                if isinstance(shape, tuple | list) and len(shape) >= 2:
+                    height, width = shape[:2]
+                    left, top, right, bottom = coords
+                    if (
+                        0 <= left <= right <= width
+                        and 0 <= top <= bottom <= height
+                        and (
+                            (left == right and left in (0, width))
+                            or (top == bottom and top in (0, height))
+                        )
+                        and 0 <= confidences[index] <= 1
+                        and class_index is not None
+                        and class_index >= 0
+                        and label.strip()
+                    ):
+                        continue
                 predictions.append(
                     DetectionPrediction(
                         label=label,

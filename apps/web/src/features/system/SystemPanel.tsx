@@ -21,6 +21,9 @@ import {
   type SystemCommandShortcutRepairResponse,
   type SystemDiagnosticsStatusResponse,
 } from "../../api/client";
+import { OfflineUpdatePanel } from "./OfflineUpdatePanel";
+import { ConfigurationDiagnostics } from "./ConfigurationDiagnostics";
+import { jobStageLabel } from "../compute/jobStageLabel";
 
 const ACTIVE_JOB_STATUSES = new Set(["queued", "running", "cancel_requested"]);
 
@@ -74,7 +77,7 @@ function previewFromBackup(backup: BackupRecord): {
   };
 }
 
-function JobStatusCard({
+export function JobStatusCard({
   title,
   job,
   onCancel,
@@ -85,9 +88,11 @@ function JobStatusCard({
 }) {
   const stage =
     typeof job.result_json?.stage === "string"
-      ? job.result_json.stage
+      ? jobStageLabel(job.status, job.result_json.stage)
       : job.status;
   const canCancel = ACTIVE_JOB_STATUSES.has(job.status) && onCancel;
+  const destination = job.result_json?.destination_path;
+  const receiptFilename = job.result_json?.restore_receipt_filename;
 
   return (
     <article className="system-job-card">
@@ -101,6 +106,14 @@ function JobStatusCard({
       <p>
         Progress {job.progress_current} / {job.progress_total}
       </p>
+      {job.job_type === "restore" &&
+        job.status === "succeeded" &&
+        typeof destination === "string" &&
+        typeof receiptFilename === "string" && (
+          <p>
+            Restore receipt <code>{destination + "/" + receiptFilename}</code>
+          </p>
+        )}
       {job.error_message && <p className="form-error">{job.error_message}</p>}
       {canCancel && (
         <button
@@ -117,7 +130,15 @@ function JobStatusCard({
 
 export function SystemPanel({
   onOpenOnboarding,
+  updatesFocus,
+  density = "comfortable",
+  onDensityChange,
+  onOpenShortcuts,
 }: {
+  density?: string;
+  onDensityChange?: (density: string) => void;
+  onOpenShortcuts?: () => void;
+  updatesFocus?: number;
   onOpenOnboarding?: () => void;
 }) {
   const queryClient = useQueryClient();
@@ -310,7 +331,9 @@ export function SystemPanel({
               Reopen onboarding
             </button>
           )}
-          <span className="status-chip">{compatibilityData.schema_status}</span>
+          <span className="status-chip">
+            {compatibilityData.schema_status.replaceAll("_", " ")}
+          </span>
         </div>
       </div>
 
@@ -360,7 +383,7 @@ export function SystemPanel({
           <dl className="system-list">
             <div>
               <dt>Status</dt>
-              <dd>{compatibilityData.schema_status}</dd>
+              <dd>{compatibilityData.schema_status.replaceAll("_", " ")}</dd>
             </div>
             <div>
               <dt>Read/write allowed</dt>
@@ -387,11 +410,40 @@ export function SystemPanel({
         </section>
       </div>
 
-      <section className="system-card">
+      <details className="system-card">
+        <summary>Hardware and providers</summary>
+        <ConfigurationDiagnostics />
+      </details>
+      {onDensityChange && (
+        <details className="system-card">
+          <summary>Appearance and keyboard</summary>
+          <label>
+            Workspace density
+            <select
+              value={density}
+              onChange={(e) => onDensityChange(e.target.value)}
+            >
+              <option value="comfortable">Comfortable</option>
+              <option value="compact">Compact</option>
+            </select>
+          </label>
+          {onOpenShortcuts && (
+            <button className="secondary" onClick={onOpenShortcuts}>
+              Keyboard shortcut reference
+            </button>
+          )}
+        </details>
+      )}
+      <OfflineUpdatePanel focusRequest={updatesFocus} />
+
+      <details className="system-card" id="system-backups">
+        <summary>Backups and restore</summary>
         <div className="section-heading">
           <div>
             <p className="eyebrow">Recovery</p>
-            <h3>Backups and restore</h3>
+            <h3 id="system-backups-heading" tabIndex={-1}>
+              Manage backups
+            </h3>
           </div>
         </div>
         <form
@@ -469,7 +521,9 @@ export function SystemPanel({
                 <article key={backup.id} className="system-record-card">
                   <div className="section-heading">
                     <div>
-                      <strong>{backup.id}</strong>
+                      <strong>
+                        {preview ? "Backup snapshot" : "Backup record"}
+                      </strong>
                       <p className="system-subtle">
                         Created {formatTimestamp(backup.created_at)}
                       </p>
@@ -485,7 +539,12 @@ export function SystemPanel({
                   )}
                   <details className="advanced-disclosure">
                     <summary>Technical storage details</summary>
-                    <code>{backup.destination_path}</code>
+                    <p>
+                      Backup ID <code>{backup.id}</code>
+                    </p>
+                    <p>
+                      Location <code>{backup.destination_path}</code>
+                    </p>
                   </details>
                   <div className="system-inline-form">
                     <button
@@ -550,221 +609,229 @@ export function SystemPanel({
               restoreBackupMutation.error?.message}
           </p>
         )}
-      </section>
+      </details>
 
-      <section className="system-grid">
-        <section className="system-card">
-          <div className="section-heading">
-            <div>
-              <p className="eyebrow">Commands</p>
-              <h3>Install or repair shortcuts</h3>
-            </div>
-            <span className="status-chip">
-              {commandShortcutData.verification_result}
-            </span>
-          </div>
-          <p className="system-subtle">
-            Installs the per-user `start-reefvision` and `update-reefvision`
-            wrappers and verifies that the shared command directory is on PATH.
-          </p>
-          <details className="advanced-disclosure">
-            <summary>Technical installation paths</summary>
-            <dl className="system-list">
+      <details className="system-card">
+        <summary>Diagnostics, commands and logs</summary>
+        <section className="system-grid">
+          <section className="system-card">
+            <div className="section-heading">
               <div>
-                <dt>Command version</dt>
-                <dd>{commandShortcutData.command_version}</dd>
+                <p className="eyebrow">Commands</p>
+                <h3>Install or repair shortcuts</h3>
               </div>
-              <div>
-                <dt>PATH status</dt>
-                <dd>
-                  {commandShortcutData.path_contains_command_directory
-                    ? "Configured"
-                    : "Missing"}
-                </dd>
-              </div>
-              <div>
-                <dt>`start-reefvision`</dt>
-                <dd>
-                  {commandShortcutData.start_command_exists
-                    ? commandShortcutData.start_command_managed
-                      ? "Managed wrapper"
-                      : "Conflict detected"
-                    : "Missing"}
-                </dd>
-              </div>
-              <div>
-                <dt>`update-reefvision`</dt>
-                <dd>
-                  {commandShortcutData.update_command_exists
-                    ? commandShortcutData.update_command_managed
-                      ? "Managed wrapper"
-                      : "Conflict detected"
-                    : "Missing"}
-                </dd>
-              </div>
-              <div>
-                <dt>Command directory</dt>
-                <dd>
-                  <code>{commandShortcutData.command_directory}</code>
-                </dd>
-              </div>
-              <div>
-                <dt>Support directory</dt>
-                <dd>
-                  <code>{commandShortcutData.support_directory}</code>
-                </dd>
-              </div>
-              <div>
-                <dt>Repository path</dt>
-                <dd>
-                  <code>
-                    {commandShortcutData.repo_path ?? "Not configured"}
-                  </code>
-                </dd>
-              </div>
-            </dl>
-          </details>
-          {commandShortcutData.notes.length > 0 && (
-            <ul className="system-details">
-              {commandShortcutData.notes.map((note) => (
-                <li key={note}>{note}</li>
-              ))}
-            </ul>
-          )}
-          <div className="system-actions">
-            <button
-              type="button"
-              onClick={() => repairCommandsMutation.mutate()}
-              disabled={repairCommandsMutation.isPending}
-            >
-              {repairCommandsMutation.isPending
-                ? "Repairing..."
-                : "Install or Repair Command-Line Shortcuts"}
-            </button>
-          </div>
-          {repairCommandsMutation.error && (
-            <p className="form-error">{repairCommandsMutation.error.message}</p>
-          )}
-          {repairCommandsMutation.data && (
-            <div className="system-verification-report">
-              <strong>
-                Verification:{" "}
-                {repairCommandsMutation.data.status.verification_result}
-              </strong>
-              <code>{repairCommandsMutation.data.output}</code>
-            </div>
-          )}
-        </section>
-
-        <section className="system-card">
-          <div className="section-heading">
-            <div>
-              <p className="eyebrow">Diagnostics</p>
-              <h3>Export support bundle</h3>
-            </div>
-          </div>
-          <p className="system-subtle">
-            Creates a redacted diagnostic archive with version, dependency,
-            migration, disk, and recent log information. Media files are not
-            included by default.
-          </p>
-          <div className="system-actions">
-            <button
-              type="button"
-              onClick={() => diagnosticsMutation.mutate()}
-              disabled={diagnosticsMutation.isPending}
-            >
-              {diagnosticsMutation.isPending
-                ? "Queueing..."
-                : "Create diagnostics bundle"}
-            </button>
-          </div>
-          {diagnosticsMutation.error && (
-            <p className="form-error">{diagnosticsMutation.error.message}</p>
-          )}
-          {diagnosticsData && (
-            <div className="system-verification-report">
-              <strong>Diagnostics job: {diagnosticsData.job.status}</strong>
-              <span>
-                Bundle version{" "}
-                {diagnosticsData.diagnostic_bundle_version ?? "Pending"}
+              <span className="status-chip">
+                {commandShortcutData.verification_result}
               </span>
-              {diagnosticsData.bundle_path && (
-                <details className="advanced-disclosure">
-                  <summary>Technical bundle location</summary>
-                  <code>{diagnosticsData.bundle_path}</code>
-                </details>
-              )}
-              {diagnosticsData.bundle_size_bytes != null && (
-                <span>{bytesLabel(diagnosticsData.bundle_size_bytes)}</span>
-              )}
-              {ACTIVE_JOB_STATUSES.has(diagnosticsData.job.status) && (
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => cancelMutation.mutate(diagnosticsData.job.id)}
-                >
-                  Cancel job
-                </button>
-              )}
             </div>
-          )}
-        </section>
-
-        <section className="system-card">
-          <div className="section-heading">
-            <div>
-              <p className="eyebrow">Paths</p>
-              <h3>Data and logs</h3>
-            </div>
-          </div>
-          <p className="system-subtle">
-            Use these locations when troubleshooting or sharing a support
-            bundle.
-          </p>
-          <details className="advanced-disclosure">
-            <summary>Show data and log locations</summary>
-            <dl className="system-list">
-              <div>
-                <dt>Data directory</dt>
-                <dd>
-                  <code>{versionData.data_dir}</code>
-                </dd>
-              </div>
-              <div>
-                <dt>Database</dt>
-                <dd>
-                  <code>
-                    {versionData.database_path ?? "In-memory or unavailable"}
-                  </code>
-                </dd>
-              </div>
-              <div>
-                <dt>Logs directory</dt>
-                <dd>
-                  <code>{logsData.logs_dir}</code>
-                </dd>
-              </div>
-            </dl>
-          </details>
-          <div className="system-log-list">
-            {logsData.files.length === 0 ? (
-              <p>No log files exist yet.</p>
-            ) : (
-              logsData.files.map((file) => (
-                <article key={file.path} className="system-log-item">
-                  <strong>{file.name}</strong>
-                  <span>{bytesLabel(file.size_bytes)}</span>
-                  <details className="advanced-disclosure">
-                    <summary>File location</summary>
-                    <code>{file.path}</code>
-                  </details>
-                </article>
-              ))
+            <p className="system-subtle">
+              Installs the per-user `start-reefvision` and `update-reefvision`
+              wrappers and verifies that the shared command directory is on
+              PATH.
+            </p>
+            <details className="advanced-disclosure">
+              <summary>Technical installation paths</summary>
+              <dl className="system-list">
+                <div>
+                  <dt>Command version</dt>
+                  <dd>{commandShortcutData.command_version}</dd>
+                </div>
+                <div>
+                  <dt>PATH status</dt>
+                  <dd>
+                    {commandShortcutData.path_contains_command_directory
+                      ? "Configured"
+                      : "Missing"}
+                  </dd>
+                </div>
+                <div>
+                  <dt>`start-reefvision`</dt>
+                  <dd>
+                    {commandShortcutData.start_command_exists
+                      ? commandShortcutData.start_command_managed
+                        ? "Managed wrapper"
+                        : "Conflict detected"
+                      : "Missing"}
+                  </dd>
+                </div>
+                <div>
+                  <dt>`update-reefvision`</dt>
+                  <dd>
+                    {commandShortcutData.update_command_exists
+                      ? commandShortcutData.update_command_managed
+                        ? "Managed wrapper"
+                        : "Conflict detected"
+                      : "Missing"}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Command directory</dt>
+                  <dd>
+                    <code>{commandShortcutData.command_directory}</code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Support directory</dt>
+                  <dd>
+                    <code>{commandShortcutData.support_directory}</code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Repository path</dt>
+                  <dd>
+                    <code>
+                      {commandShortcutData.repo_path ?? "Not configured"}
+                    </code>
+                  </dd>
+                </div>
+              </dl>
+            </details>
+            {commandShortcutData.notes.length > 0 && (
+              <ul className="system-details">
+                {commandShortcutData.notes.map((note) => (
+                  <li key={note}>{note}</li>
+                ))}
+              </ul>
             )}
-          </div>
+            <div className="system-actions">
+              <button
+                type="button"
+                onClick={() => repairCommandsMutation.mutate()}
+                disabled={repairCommandsMutation.isPending}
+              >
+                {repairCommandsMutation.isPending
+                  ? "Repairing..."
+                  : "Install or Repair Command-Line Shortcuts"}
+              </button>
+            </div>
+            {repairCommandsMutation.error && (
+              <p className="form-error">
+                {repairCommandsMutation.error.message}
+              </p>
+            )}
+            {repairCommandsMutation.data && (
+              <div className="system-verification-report">
+                <strong>
+                  Verification:{" "}
+                  {repairCommandsMutation.data.status.verification_result}
+                </strong>
+                <code>{repairCommandsMutation.data.output}</code>
+              </div>
+            )}
+          </section>
+
+          <section className="system-card">
+            <div className="section-heading">
+              <div>
+                <p className="eyebrow">Diagnostics</p>
+                <h3>Export support bundle</h3>
+              </div>
+            </div>
+            <p className="system-subtle">
+              Creates a redacted diagnostic archive with version, dependency,
+              migration, disk, and recent log information. Media files are not
+              included by default.
+            </p>
+            <div className="system-actions">
+              <button
+                type="button"
+                onClick={() => diagnosticsMutation.mutate()}
+                disabled={diagnosticsMutation.isPending}
+              >
+                {diagnosticsMutation.isPending
+                  ? "Queueing..."
+                  : "Create diagnostics bundle"}
+              </button>
+            </div>
+            {diagnosticsMutation.error && (
+              <p className="form-error">{diagnosticsMutation.error.message}</p>
+            )}
+            {diagnosticsData && (
+              <div className="system-verification-report">
+                <strong>Diagnostics job: {diagnosticsData.job.status}</strong>
+                <span>
+                  Bundle version{" "}
+                  {diagnosticsData.diagnostic_bundle_version ?? "Pending"}
+                </span>
+                {diagnosticsData.bundle_path && (
+                  <details className="advanced-disclosure">
+                    <summary>Technical bundle location</summary>
+                    <code>{diagnosticsData.bundle_path}</code>
+                  </details>
+                )}
+                {diagnosticsData.bundle_size_bytes != null && (
+                  <span>{bytesLabel(diagnosticsData.bundle_size_bytes)}</span>
+                )}
+                {ACTIVE_JOB_STATUSES.has(diagnosticsData.job.status) && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() =>
+                      cancelMutation.mutate(diagnosticsData.job.id)
+                    }
+                  >
+                    Cancel job
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section className="system-card">
+            <div className="section-heading">
+              <div>
+                <p className="eyebrow">Paths</p>
+                <h3>Data and logs</h3>
+              </div>
+            </div>
+            <p className="system-subtle">
+              Use these locations when troubleshooting or sharing a support
+              bundle.
+            </p>
+            <details className="advanced-disclosure">
+              <summary>Show data and log locations</summary>
+              <dl className="system-list">
+                <div>
+                  <dt>Data directory</dt>
+                  <dd>
+                    <code>{versionData.data_dir}</code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Database</dt>
+                  <dd>
+                    <code>
+                      {versionData.database_path ?? "In-memory or unavailable"}
+                    </code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Logs directory</dt>
+                  <dd>
+                    <code>{logsData.logs_dir}</code>
+                  </dd>
+                </div>
+              </dl>
+            </details>
+            <div className="system-log-list">
+              {logsData.files.length === 0 ? (
+                <p>No log files exist yet.</p>
+              ) : (
+                logsData.files.map((file) => (
+                  <article key={file.path} className="system-log-item">
+                    <strong>{file.name}</strong>
+                    <span>{bytesLabel(file.size_bytes)}</span>
+                    <details className="advanced-disclosure">
+                      <summary>File location</summary>
+                      <code>{file.path}</code>
+                    </details>
+                  </article>
+                ))
+              )}
+            </div>
+          </section>
         </section>
-      </section>
+      </details>
     </div>
   );
 }

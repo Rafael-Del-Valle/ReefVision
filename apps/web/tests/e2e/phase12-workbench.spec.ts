@@ -1,6 +1,10 @@
+import { mountBuiltApp } from "./mountBuiltApp";
+import {
+  openDisclosure,
+  openProjectTool,
+  workspaceTab,
+} from "./workspaceNavigation";
 import { expect, test } from "@playwright/test";
-import { readFile, readdir } from "node:fs/promises";
-import path from "node:path";
 
 const project = {
   id: "phase12e-project",
@@ -86,61 +90,52 @@ async function mockApi(page: Parameters<typeof test>[0]["page"]) {
       return;
     }
 
+    if (url.pathname.endsWith("/advanced-providers/manifests")) {
+      await route.fulfill({
+        json: [
+          {
+            provider_id: "local:reef-survey-inspector",
+            display_name: "Reef Survey Inspector",
+            maturity: "local_manifest",
+            execution_supported: false,
+            execution_surface: "blocked",
+            supported_tasks: ["detection"],
+            prompt_fields_by_task: {},
+            output_contracts_by_task: {},
+            required_model_extensions: [],
+            required_packages: [],
+            recommended_devices: [],
+            known_limitations: ["Inspect-only local manifest"],
+            integration_notes: [],
+            source_kind: "local_manifest",
+            manifest_version: 1,
+            declared_capabilities: ["detection"],
+            availability_status: "unavailable",
+            availability_reason:
+              "Provider code is never loaded from a manifest.",
+            source_filename: "reef-survey-inspector.json",
+            source_sha256: "a".repeat(64),
+            discovery_status: "valid",
+            discovery_errors: [],
+          },
+        ],
+      });
+      return;
+    }
+
+    if (url.pathname.endsWith(`/projects/${project.id}/model-catalog`)) {
+      await route.fulfill({
+        json: {
+          project_id: project.id,
+          models: [],
+          workflows: [],
+          tasks: [],
+        },
+      });
+      return;
+    }
+
     await route.abort();
-  });
-}
-
-async function mountBuiltApp(page: Parameters<typeof test>[0]["page"]) {
-  const assetDirectory = path.resolve("dist/assets");
-
-  const assets = await readdir(assetDirectory);
-
-  const scriptName = assets.find(
-    (name) => name.startsWith("index-") && name.endsWith(".js"),
-  );
-
-  const styleName = assets.find(
-    (name) => name.startsWith("index-") && name.endsWith(".css"),
-  );
-
-  if (!scriptName || !styleName) {
-    throw new Error("Vite entry assets are missing");
-  }
-
-  const [script, style] = await Promise.all([
-    readFile(path.join(assetDirectory, scriptName), "utf8"),
-    readFile(path.join(assetDirectory, styleName), "utf8"),
-  ]);
-
-  await page.route("http://127.0.0.1:8000/", async (route) => {
-    await route.fulfill({
-      contentType: "text/html",
-      body: '<main id="root"></main>',
-    });
-  });
-
-  await page.goto("http://127.0.0.1:8000/");
-
-  const packageMetadata = JSON.parse(
-    await readFile(path.resolve("package.json"), "utf8"),
-  ) as {
-    version: string;
-  };
-
-  await page.evaluate((version) => {
-    window.localStorage.setItem(
-      `reefvision.onboarding.dismissed.${version}`,
-      "true",
-    );
-  }, packageMetadata.version);
-
-  await page.addStyleTag({
-    content: style,
-  });
-
-  await page.addScriptTag({
-    content: script,
-    type: "module",
   });
 }
 
@@ -165,6 +160,7 @@ test("supports keyboard skip navigation and the minimum desktop viewport without
     name: "Skip to main content",
   });
 
+  await expect(skipLink).toBeAttached();
   await page.keyboard.press("Tab");
 
   await expect(skipLink).toBeFocused();
@@ -182,10 +178,9 @@ test("supports keyboard skip navigation and the minimum desktop viewport without
     .click();
 
   await expect(
-    page.getByRole("heading", {
-      name: "Project gallery",
-    }),
+    page.getByRole("region", { name: "Project overview" }),
   ).toBeVisible();
+  await openProjectTool(page, "Media", "Images & annotation");
 
   await expect(
     page.getByRole("complementary", { name: "Project workspace navigation" }),
@@ -205,6 +200,61 @@ test("supports keyboard skip navigation and the minimum desktop viewport without
   if (stageBox && inspectorBox) {
     expect(stageBox.x + stageBox.width <= inspectorBox.x + 1).toBe(true);
   }
+
+  const dataGroup = workspaceTab(page, "Media");
+  await dataGroup.focus();
+  await page.keyboard.press("ArrowDown");
+  const annotationGroup = workspaceTab(page, "Annotation");
+  await expect(annotationGroup).toBeFocused();
+  await expect(annotationGroup).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Home");
+  await expect(workspaceTab(page, "Overview")).toBeFocused();
+
+  await openDisclosure(page, "Tools & help");
+  const help = page.getByRole("button", { name: "Help", exact: true });
+  await help.click();
+  const guide = page.getByRole("dialog", { name: /Welcome to ReefVision/ });
+  await expect(guide.getByRole("button", { name: "Close" })).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(
+    guide.getByRole("button", { name: "Don't show on startup" }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(guide).toBeHidden();
+  await expect(help).toBeFocused();
+
+  await page.keyboard.press("Control+k");
+  const toolSearch = page.getByRole("dialog", { name: "Find a tool" });
+  const search = toolSearch.getByRole("searchbox");
+  await search.fill("best.pt");
+  await search.press("Enter");
+  await expect(workspaceTab(page, "Models")).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  await page.setViewportSize({ width: 910, height: 512 });
+  const toolbar = page.locator(".rv-global-actions");
+  const exports = toolbar.getByRole("button", { name: "Dataset exports" });
+  await exports.focus();
+  await page.keyboard.press("Enter");
+  const exportDialog = page.getByRole("dialog", { name: /dataset export/i });
+  await expect(exportDialog).toBeVisible();
+  await expect(
+    exportDialog.getByRole("button", { name: "Close" }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(exportDialog).toBeHidden();
+  await expect(exports).toBeFocused();
+  const assistant = toolbar.getByRole("button", { name: "Ask ReefVision" });
+  await assistant.focus();
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("region", { name: "ReefVision Assistant" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(assistant).toBeFocused();
 
   expect(await hasHorizontalOverflow(page)).toBe(false);
 });
@@ -230,9 +280,45 @@ test("keeps the complete three-column scientist workbench usable at the default 
     page.getByRole("complementary", { name: "Project workspace navigation" }),
   ).toBeVisible();
 
+  await openProjectTool(page, "Media", "Images & annotation");
   await expect(page.getByLabel("Workspace inspector")).toBeVisible();
 
   await expect(page.getByLabel("Inspector layout controls")).toBeVisible();
 
   expect(await hasHorizontalOverflow(page)).toBe(false);
+});
+
+test("finds inspect-only provider manifests through normal project navigation", async ({
+  page,
+}) => {
+  await mockApi(page);
+  await mountBuiltApp(page);
+
+  await page
+    .getByRole("button", { name: "Open Phase 12 Acceptance Project" })
+    .click();
+  await openProjectTool(page, "Models", "Plugins and providers");
+
+  const workspace = page.locator("section.feature-workspace").filter({
+    hasText:
+      "Local JSON manifests are inspected without loading provider code.",
+  });
+  await expect(
+    workspace.getByRole("heading", { name: "Providers" }),
+  ).toBeVisible();
+  await expect(
+    workspace.getByText(
+      "Local JSON manifests are inspected without loading provider code.",
+    ),
+  ).toBeVisible();
+  await expect(
+    workspace.getByRole("combobox", { name: "Provider", exact: true }),
+  ).toHaveValue("local:reef-survey-inspector");
+  await expect(workspace.getByText("reef-survey-inspector.json")).toBeVisible();
+  await expect(
+    workspace.getByRole("button", { name: "Run preflight" }),
+  ).toBeDisabled();
+  await expect(
+    workspace.getByRole("button", { name: "Run provider" }),
+  ).toBeDisabled();
 });

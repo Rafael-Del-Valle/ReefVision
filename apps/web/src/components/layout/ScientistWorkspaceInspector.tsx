@@ -1,5 +1,15 @@
+import type { ReactNode } from "react";
+
 import type { ReviewQueueItem } from "../../api/client";
 import type { VideoWorkspaceContext } from "../../features/video/videoWorkspaceBridge";
+import {
+  panelPluginStatus,
+  useContextualPanelLayout,
+} from "./ContextualPanelLayout";
+import {
+  contextualPanels,
+  emptyPanelPreferences,
+} from "./contextualPanelPreferences";
 import { ProjectInferenceInspector } from "./ProjectInferenceInspector";
 import { ProjectMorphometricsInspector } from "./ProjectMorphometricsInspector";
 import { ProjectTrainingMonitor } from "./ProjectTrainingMonitor";
@@ -27,6 +37,7 @@ export function ScientistWorkspaceInspector({
   activeClassCount,
   annotationType,
   projectId,
+  initialInferenceModelId,
   inferenceSelectedImageIds = [],
   focusedImageId = null,
   selectedReviewQueueId = null,
@@ -43,6 +54,7 @@ export function ScientistWorkspaceInspector({
   activeClassCount: number;
   annotationType: string;
   projectId?: string;
+  initialInferenceModelId?: string;
   inferenceSelectedImageIds?: string[];
   focusedImageId?: string | null;
   selectedReviewQueueId?: string | null;
@@ -58,13 +70,13 @@ export function ScientistWorkspaceInspector({
   const guidance = workspacePresetInspectorGuidance(activePreset);
   const preset = workspacePreset(activePreset);
   const reviewMode = activePreset === "review";
+  const layout = useContextualPanelLayout();
+  const panels =
+    layout?.panels ??
+    contextualPanels(emptyPanelPreferences(), activeView, activePreset);
 
-  return (
-    <div
-      className="rv-scientist-inspector"
-      data-workspace-view={activeView}
-      data-workspace-preset={activePreset}
-    >
+  const cards: Record<string, ReactNode> = {
+    "workflow-context": (
       <section
         className="rv-inspector-card"
         aria-label="Scientist workflow context"
@@ -81,12 +93,53 @@ export function ScientistWorkspaceInspector({
         <strong>{definition.title}</strong>
         <p>{definition.summary}</p>
 
-        <div className="rv-inspector-policy">
-          <span>Record policy</span>
+        <details className="rv-inspector-policy">
+          <summary>Evidence and review policy</summary>
           <p>{definition.recordPolicy}</p>
-        </div>
+        </details>
       </section>
+    ),
 
+    "image-inference": projectId && (
+      <ProjectInferenceInspector
+        projectId={projectId}
+        initialModelId={initialInferenceModelId}
+        selectedImageIds={inferenceSelectedImageIds}
+        onOpenModelHub={() => onNavigate("models")}
+        onOpenAdvancedProviders={() => onNavigate("advanced_providers")}
+      />
+    ),
+
+    morphometrics: projectId && onOpenMeasurements && (
+      <ProjectMorphometricsInspector
+        projectId={projectId}
+        imageId={focusedImageId}
+        onOpenMeasurements={onOpenMeasurements}
+      />
+    ),
+
+    "training-monitor": projectId && (
+      <ProjectTrainingMonitor projectId={projectId} />
+    ),
+
+    "review-queue": projectId && onOpenReviewItem && (
+      <ProjectReviewInspector
+        projectId={projectId}
+        selectedQueueId={selectedReviewQueueId}
+        onOpenItem={onOpenReviewItem}
+      />
+    ),
+
+    "video-pose": onVideoSelect && onVideoFrameChange && onVideoTrackChange && (
+      <ProjectVideoPoseInspector
+        context={videoWorkspaceContext}
+        onSelectVideo={onVideoSelect}
+        onSeekFrame={onVideoFrameChange}
+        onSelectTrack={onVideoTrackChange}
+      />
+    ),
+
+    "truth-boundary": (
       <section
         className="rv-inspector-card rv-inspector-truth"
         aria-label="Scientific truth boundary"
@@ -123,71 +176,21 @@ export function ScientistWorkspaceInspector({
           </div>
         </div>
       </section>
+    ),
 
-      {activeView === "gallery" &&
-        activePreset !== "morphometrics" &&
-        projectId && (
-          <ProjectInferenceInspector
-            projectId={projectId}
-            selectedImageIds={inferenceSelectedImageIds}
-            onOpenModelHub={() => onNavigate("models")}
-            onOpenAdvancedProviders={() => onNavigate("advanced_providers")}
-          />
-        )}
-
-      {activeView === "gallery" &&
-        activePreset === "morphometrics" &&
-        projectId &&
-        onOpenMeasurements && (
-          <ProjectMorphometricsInspector
-            projectId={projectId}
-            imageId={focusedImageId}
-            onOpenMeasurements={onOpenMeasurements}
-          />
-        )}
-
-      {activeView === "training" && projectId && (
-        <ProjectTrainingMonitor projectId={projectId} />
-      )}
-
-      {activeView === "review_queue" && projectId && onOpenReviewItem && (
-        <ProjectReviewInspector
-          projectId={projectId}
-          selectedQueueId={selectedReviewQueueId}
-          onOpenItem={onOpenReviewItem}
-        />
-      )}
-
-      {activeView === "video" &&
-        onVideoSelect &&
-        onVideoFrameChange &&
-        onVideoTrackChange && (
-          <ProjectVideoPoseInspector
-            context={videoWorkspaceContext}
-            onSelectVideo={onVideoSelect}
-            onSeekFrame={onVideoFrameChange}
-            onSelectTrack={onVideoTrackChange}
-          />
-        )}
-
-      <section
+    "preset-guidance": (
+      <details
         className="rv-inspector-card"
         aria-label="Workspace preset guidance"
       >
-        <span className="rv-inspector-kicker">{preset.label}</span>
-        <strong>{guidance.title}</strong>
+        <summary>{guidance.title}</summary>
         <p>{guidance.description}</p>
-      </section>
+      </details>
+    ),
 
-      <section
-        className="rv-inspector-card"
-        aria-label="Related canonical tools"
-      >
-        <strong>Related canonical tools</strong>
-        <p>
-          These shortcuts only change the visible workspace. Scientific state
-          remains owned by the destination tool.
-        </p>
+    "related-workspaces": (
+      <section className="rv-inspector-card" aria-label="Related workspaces">
+        <strong>Related workspaces</strong>
 
         <div className="rv-inspector-actions">
           {definition.actions.map((action) => (
@@ -203,12 +206,14 @@ export function ScientistWorkspaceInspector({
           ))}
         </div>
       </section>
+    ),
 
-      <section
+    "project-context": (
+      <details
         className="rv-inspector-card"
         aria-label="Project inspector context"
       >
-        <strong>Project context</strong>
+        <summary>Project context</summary>
 
         <dl>
           <div>
@@ -223,17 +228,44 @@ export function ScientistWorkspaceInspector({
             <dt>Preset</dt>
             <dd>{preset.label}</dd>
           </div>
-          <div>
-            <dt>State owner</dt>
-            <dd>Canonical workspace</dd>
-          </div>
         </dl>
+      </details>
+    ),
+  };
 
-        <p>
-          Inspector content is contextual UI only. It does not create a second
-          source of scientific state.
-        </p>
-      </section>
+  return (
+    <div
+      className="rv-scientist-inspector"
+      data-workspace-view={activeView}
+      data-workspace-preset={activePreset}
+    >
+      {panels.map((panel) => {
+        const content =
+          panel.pluginRecordId && layout ? (
+            <section
+              className="rv-inspector-card"
+              aria-label={`${panel.label} plugin panel`}
+            >
+              <strong>{panel.label}</strong>
+              <p>{panelPluginStatus(layout, panel)}</p>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => onNavigate("advanced_providers")}
+              >
+                Open Plugins and providers
+              </button>
+            </section>
+          ) : (
+            cards[panel.id]
+          );
+        if (!content || layout?.hidden.includes(panel.id)) return null;
+        return (
+          <div key={panel.id} data-contextual-panel={panel.id}>
+            {content}
+          </div>
+        );
+      })}
     </div>
   );
 }

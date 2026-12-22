@@ -552,6 +552,7 @@ class PoseActiveLearningService:
         weights: dict[str, float],
         provider_components: dict[str, float] | None = None,
         model_disagreement: float | None = None,
+        temporal_source: bool = True,
     ) -> tuple[float, dict[str, float], list[str]]:
         confidence_risk = [
             1.0 - item.landmark_confidence if item.landmark_confidence is not None else 1.0
@@ -644,6 +645,9 @@ class PoseActiveLearningService:
             "motion_anomaly": motion_anomaly,
         }
 
+        if not temporal_source:
+            for key in ("association_uncertainty", "identity_break_signal", "motion_anomaly"):
+                del components[key]
         if provider_components:
             for key, value in provider_components.items():
                 if key in {"heatmap_entropy", "paf_ambiguity"}:
@@ -669,13 +673,13 @@ class PoseActiveLearningService:
             reasons.append("low_landmark_confidence")
         if visibility_uncertainty >= 0.25:
             reasons.append("uncertain_or_missing_landmarks")
-        if association_uncertainty >= 0.35:
+        if temporal_source and association_uncertainty >= 0.35:
             reasons.append("low_temporal_association_confidence")
         if repeated_landmark_ambiguity >= 0.25:
             reasons.append("repeated_landmark_ambiguity")
-        if identity_break_signal > 0:
+        if temporal_source and identity_break_signal > 0:
             reasons.append("identity_break_or_nearby_break")
-        if motion_anomaly >= 0.25:
+        if temporal_source and motion_anomaly >= 0.25:
             reasons.append("temporal_motion_anomaly")
         if components.get("model_disagreement", 0.0) >= 0.25:
             reasons.append("cross_model_pose_disagreement")
@@ -694,12 +698,24 @@ class PoseActiveLearningService:
         request: PoseActiveLearningRoundCreateRequest,
     ) -> PoseActiveLearningRoundResponse:
         video = self._video(project_id, request.video_id)
+        still = (video.metadata_json or {}).get("pose_still_source")
+        if still and request.selection_unit != "frame":
+            raise ValidationError(
+                "A gallery still supports frame selection. It has no timed clips."
+            )
         tracks = self._tracks(video, request.track_ids)
         comparison_tracks = self._tracks(video, [])
         model_ids = self._models(project_id, request.model_ids)
 
         weights = request.weights.model_dump(mode="json")
+        grouping = (
+            {"source_grouping": request.grouping.model_dump(mode="json")}
+            if request.grouping is not None
+            else {}
+        )
         raw_candidates: list[dict[str, Any]] = []
+        if still:
+            grouping["pose_still_source"] = dict(still)
 
         for track in tracks:
             observations = self._latest_observations(track.id)
@@ -757,6 +773,7 @@ class PoseActiveLearningService:
                     weights=weights,
                     provider_components=provider_components,
                     model_disagreement=model_disagreement,
+                    temporal_source=not bool(still),
                 )
 
                 if request.selection_unit == "frame":
@@ -971,7 +988,31 @@ class PoseActiveLearningService:
                 "Pose Active Learning selection constraints removed every candidate"
             )
 
+        from reefvision.services.ecology_pose_links import EcologyPoseLinkService
+        from reefvision.services.temporal_reefpose_sources import _group_tokens
+
+        ecology = EcologyPoseLinkService(self.session)
+        if request.grouping is not None:
+            study = ecology.reviewed_grouping_evidence(
+                video, request.track_ids[0], {int(item["focus_frame"]) for item in selected}
+            )
+            if study:
+                grouping["source_grouping_study"] = study
+        track_by_id = {track.id: track for track in tracks}
         for item in selected:
+            track = track_by_id[item["video_track_id"]]
+            source_tokens = sorted(
+                set(_group_tokens(video.metadata_json or {}))
+                | set(_group_tokens(track.metadata_json or {}))
+            )
+            if source_tokens:
+                item["provenance"]["recorded_group_tokens"] = source_tokens
+            if "source_grouping_study" not in grouping:
+                reviewed = ecology.reviewed_grouping_evidence(
+                    video, track.id, {int(item["focus_frame"])}
+                )
+                if reviewed:
+                    item["provenance"]["source_grouping_study"] = reviewed
             selection_metadata = {
                 "selection_mode": request.selection_mode,
                 "diversity_weight": (
@@ -986,6 +1027,7 @@ class PoseActiveLearningService:
             item["selection_metadata"] = selection_metadata
             item["provenance"] = {
                 **dict(item["provenance"]),
+                **grouping,
                 "selection_metadata": selection_metadata,
             }
             item["provenance_sha256"] = canonical_json_sha256(item["provenance"])
@@ -1001,6 +1043,7 @@ class PoseActiveLearningService:
             "requested_size": request.requested_size,
             "clip_radius_frames": request.clip_radius_frames,
             "minimum_frame_spacing": request.minimum_frame_spacing,
+            **grouping,
             "selection_mode": request.selection_mode,
             "diversity_weight": (
                 float(request.diversity_weight)
@@ -1197,6 +1240,8 @@ class PoseActiveLearningService:
         self,
         candidate_id: str,
         request: PoseActiveLearningReviewRequest,
+        *,
+        commit: bool = True,
     ) -> PoseActiveLearningCandidateResponse:
         candidate = self._candidate(candidate_id)
         track = self.session.get(
@@ -1222,7 +1267,10 @@ class PoseActiveLearningService:
             candidate.review_status = "in_review"
             candidate.review_started_track_revision = track.revision
             candidate.reviewed_by = request.reviewed_by
-            self.session.commit()
+            if commit:
+                self.session.commit()
+            else:
+                self.session.flush()
             self.session.refresh(candidate)
             return self._candidate_response(candidate)
 
@@ -1233,7 +1281,10 @@ class PoseActiveLearningService:
             candidate.reviewed_by = request.reviewed_by
             candidate.reviewed_at = utc_now()
             self._refresh_round_status(candidate.round_id)
-            self.session.commit()
+            if commit:
+                self.session.commit()
+            else:
+                self.session.flush()
             self.session.refresh(candidate)
             return self._candidate_response(candidate)
 
@@ -1328,7 +1379,10 @@ class PoseActiveLearningService:
         candidate.reviewed_at = utc_now()
 
         self._refresh_round_status(candidate.round_id)
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
         self.session.refresh(candidate)
         return self._candidate_response(candidate)
 

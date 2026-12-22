@@ -1,0 +1,36 @@
+.experiment-comparison-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+.experiment-comparison-layout .training-run-list {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  max-height: 23rem;
+  overflow: auto;
+  padding: 0.25rem;
+}
+
+.experiment-comparison-layout .training-compare-card {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.experiment-comparison-layout .training-compare-card > :not(input) {
+  grid-column: 2;
+  overflow-wrap: anywhere;
+}
+
+.experiment-comparison-table table :is(th, td) {
+  min-width: 10rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+
+.experiment-comparison-table tbody th {
+  position: static;
+}
+
+.experiment-comparison-table pre {
+  white-space: pre-wrap;
+}

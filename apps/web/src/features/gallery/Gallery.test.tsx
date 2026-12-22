@@ -61,6 +61,7 @@ function renderGallery(
   onOpenAnnotation?: (imageId: string) => void,
   onInferenceSelectionChange?: (imageIds: string[]) => void,
   onFocusedImageChange?: (imageId: string | null) => void,
+  pose?: { onOpenPoseSource: (id: string) => void; purpose: "annotation" },
 ) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -72,6 +73,7 @@ function renderGallery(
         onOpenAnnotation={onOpenAnnotation}
         onInferenceSelectionChange={onInferenceSelectionChange}
         onFocusedImageChange={onFocusedImageChange}
+        {...pose}
       />
     </QueryClientProvider>,
   );
@@ -79,11 +81,162 @@ function renderGallery(
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   window.localStorage.clear();
 });
 
+describe("Gallery thumbnail priority", () => {
+  it("requests the focused thumbnail immediately and keeps the remaining page lazy", async () => {
+    const frames = ["first", "second", "third"].map((id) => ({
+      ...image,
+      id,
+      original_filename: id + ".png",
+      thumbnail_path: "thumbnails/" + id + ".jpg",
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      jsonResponse({
+        items: frames,
+        total: 3,
+        page: 1,
+        page_size: 24,
+        pages: 1,
+      }),
+    );
+    renderGallery();
+    const card = async (name: string) =>
+      screen.findByRole("img", { name: "Thumbnail of " + name + ".png" });
+    const strip = (name: string) =>
+      screen
+        .getByRole("listitem", { name: "Focus " + name + ".png" })
+        .querySelector("img");
+    expect(await card("first")).toHaveAttribute("loading", "eager");
+    expect(strip("first")).toHaveAttribute("loading", "eager");
+    expect(strip("first")?.getAttribute("src")).toBe(
+      (await card("first")).getAttribute("src"),
+    );
+    expect(await card("second")).toHaveAttribute("loading", "lazy");
+    fireEvent.click(screen.getByRole("listitem", { name: "Focus second.png" }));
+    expect(await card("second")).toHaveAttribute("loading", "eager");
+    expect(strip("second")).toHaveAttribute("loading", "eager");
+    expect(await card("first")).toHaveAttribute("loading", "lazy");
+    expect(await card("third")).toHaveAttribute("loading", "lazy");
+  });
+});
+
 describe("Gallery pending thumbnail refresh", () => {
+  it("stops background reads after a connection error and resumes after explicit refresh", async () => {
+    vi.useFakeTimers();
+    let offline = false;
+    let thumbnail: string | null = null;
+    const reads = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      offline
+        ? jsonResponse({ detail: "Local image service unavailable" }, 503)
+        : jsonResponse({
+            items: [{ ...image, thumbnail_path: thumbnail }],
+            total: 1,
+            page: 1,
+            page_size: 24,
+            pages: 1,
+          }),
+    );
+    const tick = (ms: number) =>
+      act(async () => vi.advanceTimersByTimeAsync(ms));
+    renderGallery();
+    await tick(1);
+    expect(
+      screen.getByRole("article", { name: /swiftia-01\.png/ }),
+    ).toBeVisible();
+    offline = true;
+    await tick(5_001);
+    expect(screen.getByText("Images could not be loaded")).toBeVisible();
+    expect(reads).toHaveBeenCalledTimes(2);
+    await tick(20_000);
+    expect(reads).toHaveBeenCalledTimes(2);
+
+    offline = false;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh pending thumbnails" }),
+    );
+    await tick(1);
+    expect(screen.queryByText("Images could not be loaded")).toBeNull();
+    thumbnail = "thumbnails/completed.jpg";
+    await tick(5_001);
+    expect(screen.getByAltText("Thumbnail of swiftia-01.png")).toBeVisible();
+    expect(reads).toHaveBeenCalledTimes(4);
+  });
+
+  it("rearms exhausted polling after a later import on the same image page", async () => {
+    vi.useFakeTimers();
+    let imported = false;
+    let thumbnail: string | null = null;
+    let reads = 0;
+    const next = {
+      ...image,
+      id: "image-later",
+      original_filename: "later-camera.jpg",
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).includes("/imports/images")) {
+        imported = true;
+        return jsonResponse({
+          project_id: project.id,
+          successful: [
+            {
+              filename: next.original_filename,
+              image_id: next.id,
+              status: "successful",
+            },
+          ],
+          duplicates: [],
+          unsupported: [],
+          failed: [],
+        });
+      }
+      reads += 1;
+      const items = imported
+        ? [{ ...next, thumbnail_path: thumbnail }, image]
+        : [image];
+      return jsonResponse({
+        items,
+        total: items.length,
+        page: 1,
+        page_size: 24,
+        pages: 1,
+      });
+    });
+    const tick = (ms: number) =>
+      act(async () => vi.advanceTimersByTimeAsync(ms));
+    const { container } = renderGallery();
+    await tick(1);
+    for (let index = 0; index < 12; index += 1) await tick(5_001);
+    expect(reads).toBe(13);
+    await tick(5_001);
+    expect(reads).toBe(13);
+
+    const picker = container.querySelector<HTMLInputElement>(
+      'input[type="file"]:not([webkitdirectory])',
+    )!;
+    fireEvent.change(picker, {
+      target: {
+        files: [
+          new File(["generated JPEG fixture"], next.original_filename, {
+            type: "image/jpeg",
+          }),
+        ],
+      },
+    });
+    await tick(3);
+    expect(
+      screen.getByRole("article", { name: /later-camera\.jpg/ }),
+    ).toBeVisible();
+    expect(reads).toBe(14);
+    thumbnail = "thumbnails/later-camera.jpg";
+    await tick(5_001);
+    expect(screen.getByAltText("Thumbnail of later-camera.jpg")).toBeVisible();
+    expect(reads).toBe(15);
+  });
+
   it("limits background metadata checks to the currently pending thumbnails", () => {
     const pending = { items: [{ thumbnail_path: null }] };
     const complete = { items: [{ thumbnail_path: "thumbnails/ready.jpg" }] };
@@ -172,14 +325,15 @@ describe("Gallery pending thumbnail refresh", () => {
 });
 
 describe("Gallery", () => {
-  it("edits image grouping and annotation status", async () => {
+  it("saves the edited group and annotation status after a thumbnail refresh", async () => {
+    let thumbnailPath: string | null = null;
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async (input, init) => {
         const url = String(input);
         if (url.includes(`/projects/${project.id}/images`)) {
           return jsonResponse({
-            items: [image],
+            items: [{ ...image, thumbnail_path: thumbnailPath }],
             total: 1,
             page: 1,
             page_size: 24,
@@ -209,6 +363,13 @@ describe("Gallery", () => {
       screen.getByLabelText("Image status"),
       "reviewed",
     );
+    thumbnailPath = "thumbnails/completed.jpg";
+    await userEvent.click(
+      screen.getByRole("button", { name: "Refresh pending thumbnails" }),
+    );
+    expect(
+      await screen.findByAltText("Thumbnail of swiftia-01.png"),
+    ).toBeVisible();
     await userEvent.click(
       screen.getByRole("button", { name: "Save metadata" }),
     );
@@ -225,6 +386,143 @@ describe("Gallery", () => {
         }),
       ),
     );
+  });
+
+  it("refreshes server metadata independently of an edit to the other field", async () => {
+    let current = { ...image };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      jsonResponse({
+        items: [current],
+        total: 1,
+        page: 1,
+        page_size: 24,
+        pages: 1,
+      }),
+    );
+    renderGallery();
+    const group = await screen.findByPlaceholderText("e.g. source-image-001");
+    const status = screen.getByLabelText("Image status");
+    const refresh = screen.getByRole("button", {
+      name: "Refresh pending thumbnails",
+    });
+
+    await userEvent.type(group, "unsaved-colony");
+    current = { ...current, annotation_status: "reviewed" };
+    await userEvent.click(refresh);
+    await waitFor(() => expect(status).toHaveValue("reviewed"));
+    expect.soft(group).toHaveValue("unsaved-colony");
+
+    await userEvent.selectOptions(status, "in_progress");
+    current = { ...current, group_key: "server-colony" };
+    await userEvent.click(refresh);
+    await waitFor(() => expect(group).toHaveValue("server-colony"));
+    expect(status).toHaveValue("in_progress");
+  });
+
+  it("identifies the annotated primary frame and preserved auxiliary MPO images", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({
+        items: [{ ...image, mpo_auxiliary_frame_count: 1 }],
+        total: 1,
+        page: 1,
+        page_size: 24,
+        pages: 1,
+      }),
+    );
+    renderGallery();
+    await userEvent.click(await screen.findByText("Image details"));
+    expect(
+      screen.getByText(/Annotation and inference use the primary view/),
+    ).toHaveTextContent("preserves 1 auxiliary image.");
+  });
+  it("keeps card shortcuts on the card and supports typing and saving with the keyboard", async () => {
+    const onOpen = vi.fn();
+    const save = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "PATCH") {
+        save(JSON.parse(String(init.body)));
+        return jsonResponse(image);
+      }
+      return jsonResponse({
+        items: [image],
+        total: 1,
+        page: 1,
+        page_size: 24,
+        pages: 1,
+      });
+    });
+    renderGallery(onOpen);
+    const card = await screen.findByRole("article", {
+      name: /swiftia-01\.png/,
+    });
+    await userEvent.click(screen.getByText("Image details"));
+    const group = screen.getByPlaceholderText("e.g. source-image-001");
+    const selected = screen.getByLabelText("Select image");
+    await userEvent.type(group, "north transect");
+    expect.soft(group).toHaveValue("north transect");
+    expect.soft(selected).not.toBeChecked();
+
+    screen.getByRole("button", { name: "Save metadata" }).focus();
+    await userEvent.keyboard("{Enter}");
+    expect.soft(save).toHaveBeenCalledWith({
+      group_key: "north transect",
+      annotation_status: "unannotated",
+    });
+    expect.soft(onOpen).not.toHaveBeenCalled();
+
+    card.focus();
+    await userEvent.keyboard(" ");
+    expect(selected).toBeChecked();
+    await userEvent.keyboard("{Enter}");
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(image.id);
+  });
+
+  it("uses a paginated table and keeps selections when adding the next page", async () => {
+    const onOpen = vi.fn();
+    const onBatch = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const page = Number(url.searchParams.get("page") || 1);
+      return jsonResponse({
+        items: [
+          {
+            ...image,
+            id: "item-" + page,
+            original_filename: "sample-" + page + ".png",
+          },
+        ],
+        total: 25,
+        page,
+        page_size: 24,
+        pages: 2,
+      });
+    });
+    renderGallery(onOpen, onBatch);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Table view" }),
+    );
+    await screen.findByRole("table", { name: "Project images" });
+    expect(screen.queryByRole("article")).not.toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("checkbox", { name: "Select sample-1.png" }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: /^Next$/ }));
+    await screen.findByRole("checkbox", { name: "Select sample-2.png" });
+    await userEvent.click(
+      screen.getByRole("button", { name: "Select all visible" }),
+    );
+    await waitFor(() =>
+      expect(onBatch).toHaveBeenLastCalledWith(["item-1", "item-2"]),
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Annotate sample-2.png" }),
+    );
+    expect(onOpen).toHaveBeenCalledWith("item-2");
+    cleanup();
+    renderGallery();
+    expect(
+      await screen.findByRole("table", { name: "Project images" }),
+    ).toBeInTheDocument();
   });
 
   it("opens the annotation editor for a selected image", async () => {
@@ -1648,4 +1946,40 @@ describe("Gallery", () => {
     await userEvent.click(first);
     await waitFor(() => expect(filmstrip.scrollLeft).toBe(100));
   });
+});
+
+it("opens the managed source for an explicitly chosen gallery still in the annotation workspace", async () => {
+  const onOpenPoseSource = vi.fn();
+  const postPath = "/projects/project-1/images/image-1/pose-source";
+  const fetcher = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (input, init) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname.endsWith(postPath) && init?.method === "POST")
+        return jsonResponse({ id: "source-1" });
+      return jsonResponse({
+        items: [image],
+        total: 1,
+        page: 1,
+        pages: 1,
+        page_size: 24,
+      });
+    });
+  renderGallery(undefined, undefined, undefined, {
+    purpose: "annotation",
+    onOpenPoseSource,
+  });
+  expect(
+    await screen.findByRole("heading", { name: "Choose an image to annotate" }),
+  ).toBeVisible();
+  const open = await screen.findByRole("button", {
+    name: "Annotate keypoints",
+  });
+  expect(
+    fetcher.mock.calls.some(([url]) => String(url).endsWith(postPath)),
+  ).toBe(false);
+  await userEvent.click(open);
+  await waitFor(() =>
+    expect(onOpenPoseSource).toHaveBeenCalledWith("source-1"),
+  );
 });

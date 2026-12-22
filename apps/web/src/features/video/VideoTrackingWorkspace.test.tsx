@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Project } from "../../api/client";
@@ -13,6 +19,18 @@ import * as geographicApi from "./videoGeographicMovementAnalyticsApi";
 import type { GeographicTrackAnalytics } from "./videoGeographicMovementAnalyticsApi";
 import * as poseInteropApi from "./poseInteroperabilityApi";
 
+vi.mock("./PoseActiveLearningPanel", () => ({
+  PoseActiveLearningPanel: ({
+    onOpenPoseInference,
+  }: {
+    onOpenPoseInference?: (id?: string) => void;
+  }) => (
+    <button onClick={() => onOpenPoseInference?.("reefpose-model-1")}>
+      Review guided inference selection
+    </button>
+  ),
+}));
+
 vi.mock("./BehaviorDynamicsPanel", () => ({
   BehaviorDynamicsPanel: ({
     trackId,
@@ -22,8 +40,28 @@ vi.mock("./BehaviorDynamicsPanel", () => ({
     frameIndex: number;
   }) => (
     <section data-testid="mock-behavior-dynamics-panel">
-      {trackId} · frame {frameIndex}
+      {trackId} Â· frame {frameIndex}
     </section>
+  ),
+}));
+
+vi.mock("./PoseIdentityReviewPanel", () => ({
+  PoseIdentityReviewPanel: ({
+    videoId,
+    frameIndex,
+  }: {
+    videoId: string;
+    frameIndex: number;
+  }) => (
+    <section data-testid="mock-pose-identity-review-panel">
+      {videoId} Â· frame {frameIndex}
+    </section>
+  ),
+}));
+
+vi.mock("./BiologicalMovementPanel", () => ({
+  BiologicalMovementPanel: ({ videoId }: { videoId: string }) => (
+    <section data-testid="mock-biological-movement-panel">{videoId}</section>
   ),
 }));
 
@@ -93,6 +131,7 @@ vi.mock("./videoApi", async () => {
     getAnnotatedVideoExports: vi.fn(),
     importVideo: vi.fn(),
     updateVideoTrack: vi.fn(),
+    deleteVideoTracks: vi.fn(),
   };
 });
 
@@ -129,6 +168,7 @@ const project: Project = {
 
 function renderWorkspace(
   options: {
+    entryIntent?: "media" | "pose" | "tracking";
     onWorkspaceContextChange?: (context: VideoWorkspaceContext | null) => void;
     workspaceCommand?: VideoWorkspaceCommand | null;
     onWorkspaceCommandHandled?: (commandId: number) => void;
@@ -140,6 +180,7 @@ function renderWorkspace(
 
   const renderTree = (
     nextOptions: {
+      entryIntent?: "media" | "pose" | "tracking";
       onWorkspaceContextChange?: (
         context: VideoWorkspaceContext | null,
       ) => void;
@@ -167,6 +208,26 @@ function renderWorkspace(
 }
 
 describe("VideoTrackingWorkspace", () => {
+  it("opens the media collection table and the native pose overlay from their workspace entries", async () => {
+    const view = renderWorkspace({ entryIntent: "media" });
+    await screen.findByRole("button", { name: "fish.mp4" });
+    expect(
+      screen.getByRole("table", { name: "Managed media" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Tracker benchmark" }),
+    ).not.toBeInTheDocument();
+    expect(api.getVideoTracks).not.toHaveBeenCalled();
+    expect(api.getVideoTrackingRuns).not.toHaveBeenCalled();
+    expect(api.getTrackingModels).not.toHaveBeenCalled();
+    view.unmount();
+    renderWorkspace({ entryIntent: "pose" });
+    expect(
+      await screen.findByRole("checkbox", {
+        name: "Enable source-coordinate overlay",
+      }),
+    ).toBeChecked();
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.getVideos).mockResolvedValue([
@@ -325,6 +386,61 @@ describe("VideoTrackingWorkspace", () => {
     );
   });
 
+  it("waits for the workflow's replay track when a previous track is cached", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+    const priorTrack: api.VideoTrackRecord = {
+      id: "prior-track",
+      video_id: "video-1",
+      label_class_id: "class-1",
+      track_number: 1,
+      geometry_kind: "bbox",
+      keyframes_json: [],
+      interpolation: "linear",
+      status: "machine_generated",
+      source_model_id: "pose-model-1",
+      source_job_id: "prior-job",
+      metadata_json: {},
+      revision: 1,
+    };
+    const replayTrack = {
+      ...priorTrack,
+      id: "replay-track",
+      track_number: 2,
+      source_job_id: "replay-job",
+    };
+    client.setQueryData(["video-tracks", "video-1"], [priorTrack]);
+    vi.mocked(api.getVideoTracks).mockResolvedValue([priorTrack, replayTrack]);
+    const onHandled = vi.fn();
+
+    render(
+      <QueryClientProvider client={client}>
+        <VideoTrackingWorkspace
+          project={project}
+          workspaceCommand={{
+            id: 10,
+            type: "open_workflow_pose_review",
+            runId: "replay-run",
+            videoId: "video-1",
+            trackId: replayTrack.id,
+          }}
+          onWorkspaceCommandHandled={onHandled}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("combobox", { name: "Existing track" }),
+      ).toHaveValue(replayTrack.id);
+      expect(
+        screen.getByLabelText("Enable source-coordinate overlay"),
+      ).toBeChecked();
+    });
+    expect(onHandled).toHaveBeenCalledExactlyOnceWith(10);
+  });
+
   it("imports video with optional SRT and AirData alignment inputs", async () => {
     renderWorkspace();
     await screen.findByText("Managed videos");
@@ -340,6 +456,15 @@ describe("VideoTrackingWorkspace", () => {
     });
     fireEvent.change(screen.getByLabelText("DJI SRT telemetry (optional)"), {
       target: { files: [srt] },
+    });
+    fireEvent.change(
+      await screen.findByLabelText(
+        "SRT wall-clock UTC offset (minutes, optional)",
+      ),
+      { target: { value: "-300" } },
+    );
+    fireEvent.change(screen.getByLabelText("SRT timezone evidence"), {
+      target: { value: "field log confirms EST" },
     });
     fireEvent.change(
       screen.getByLabelText("AirData CSV telemetry (optional)"),
@@ -362,6 +487,8 @@ describe("VideoTrackingWorkspace", () => {
     await waitFor(() =>
       expect(api.importVideo).toHaveBeenCalledWith(project.id, video, {
         telemetryFile: srt,
+        telemetryUtcOffsetMinutes: -300,
+        telemetryUtcOffsetEvidence: "field log confirms EST",
         airdataFile: airdata,
         airdataTimeOffsetSeconds: 6.19,
         airdataTimeOffsetEvidence: "source-only SRT/AirData alignment",
@@ -524,9 +651,12 @@ describe("VideoTrackingWorkspace", () => {
     expect(screen.getByTestId("mock-active-map-frame")).toHaveTextContent("60");
   });
 
-  it("smoke-tests pose prediction review with repeated landmarks and absent keypoints", async () => {
-    const poseSchema = {
-      schema_version: "pose-landmarks-0001" as const,
+  it("reviews native pose tracks with repeated landmarks without selecting a template", async () => {
+    const poseSchema: api.PoseLandmarkSchema = {
+      schema_version: "pose-anatomy-0002",
+      schema_id: "905cc36e-6110-4862-b65d-67eec6a177f1",
+      schema_revision: 3,
+      content_hash: "b".repeat(64),
       groups: [
         { name: "bell_center", count: 1 },
         { name: "tentacle", count: 2 },
@@ -534,6 +664,22 @@ describe("VideoTrackingWorkspace", () => {
       expanded_labels: ["bell_center", "tentacle", "tentacle"],
       keypoint_count: 3,
       allows_repeated_labels: true,
+      landmarks: [
+        { id: "bell", name: "bell_center" },
+        {
+          id: "tentacle-left",
+          name: "tentacle",
+          repeat_group: "tentacle",
+          repeat_index: 0,
+        },
+        {
+          id: "tentacle-right",
+          name: "tentacle",
+          repeat_group: "tentacle",
+          repeat_index: 1,
+        },
+      ],
+      edges: [{ from_id: "bell", to_id: "tentacle-left" }],
     };
     const machineTrack: api.VideoTrackRecord = {
       id: "pose-track-1",
@@ -575,6 +721,12 @@ describe("VideoTrackingWorkspace", () => {
     renderWorkspace();
 
     await screen.findByRole("option", { name: /Track 7/ });
+    expect(
+      screen.getByTestId("mock-pose-identity-review-panel"),
+    ).toHaveTextContent("video-1 Â· frame 0");
+    expect(
+      screen.getByTestId("mock-biological-movement-panel"),
+    ).toHaveTextContent("video-1");
     fireEvent.change(screen.getByLabelText("Existing track"), {
       target: { value: machineTrack.id },
     });
@@ -592,19 +744,26 @@ describe("VideoTrackingWorkspace", () => {
     expect(
       screen.getByRole("heading", { name: "Scientific pose visualization" }),
     ).toBeInTheDocument();
-    const slpExport = screen.getByRole("link", { name: "SLEAP SLP" });
+    expect(
+      screen.queryByRole("link", { name: "SLEAP SLP" }),
+    ).not.toBeInTheDocument();
+    const archiveScope = screen.getByRole("checkbox", {
+      name: "Include unreviewed tracks in archival export",
+    });
+    expect(archiveScope).not.toBeChecked();
+    expect(
+      screen.queryByRole("link", { name: "COCO pose" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/No verified pose tracks are available/),
+    ).toBeVisible();
+    fireEvent.click(archiveScope);
     const nwbExport = screen.getByRole("link", { name: "NWB" });
     const cocoExport = screen.getByRole("link", { name: "COCO pose" });
     const dlcExport = screen.getByRole("link", { name: "DeepLabCut CSV" });
     const yoloExport = screen.getByRole("link", {
       name: "Ultralytics pose ZIP",
     });
-    expect(slpExport).toHaveAttribute(
-      "href",
-      expect.stringContaining(
-        "/videos/video-1/pose-interoperability/export?format=slp",
-      ),
-    );
     expect(nwbExport).toHaveAttribute(
       "href",
       expect.stringContaining("format=nwb"),
@@ -621,6 +780,13 @@ describe("VideoTrackingWorkspace", () => {
       "href",
       expect.stringContaining("format=ultralytics_pose"),
     );
+    expect(cocoExport.getAttribute("href")).toContain(
+      "include_unreviewed=true",
+    );
+    fireEvent.click(archiveScope);
+    expect(
+      screen.queryByRole("link", { name: "COCO pose" }),
+    ).not.toBeInTheDocument();
 
     expect(screen.getByText("tentacle 1 / 2")).toBeInTheDocument();
     expect(screen.queryByLabelText("tentacle 2")).not.toBeInTheDocument();
@@ -668,6 +834,7 @@ describe("VideoTrackingWorkspace", () => {
     const [, payload] = vi.mocked(api.updateVideoTrack).mock.calls[0];
 
     expect(payload.base_revision).toBe(3);
+    expect(payload.pose_schema_binding).toBeUndefined();
     expect(payload.keyframes).toHaveLength(1);
     const persisted = payload.keyframes[0];
 
@@ -690,6 +857,7 @@ describe("VideoTrackingWorkspace", () => {
           occurrence_index: 0,
           confidence: 0.84,
           source: "corrected",
+          landmark_id: "tentacle-left",
         }),
       ]),
     );
@@ -758,6 +926,40 @@ describe("VideoTrackingWorkspace", () => {
       "Segmentation mask 1 for track 8",
     );
     expect(renderedMask).toHaveAttribute("points", "110,130 390,140 380,360");
+    const removeMachine = screen.getByRole("button", {
+      name: "Remove machine tracks",
+    });
+    const originalConfirm = vi
+      .spyOn(window, "confirm")
+      .mockImplementation(() => Promise.resolve(false) as unknown as boolean);
+    removeMachine.focus();
+    fireEvent.click(removeMachine);
+    const removeConfirmation = await screen.findByRole("alertdialog", {
+      name: "Remove machine tracks?",
+    });
+    expect(api.deleteVideoTracks).not.toHaveBeenCalled();
+    fireEvent.keyDown(
+      within(removeConfirmation).getByRole("button", { name: "Cancel" }),
+      {
+        key: "Escape",
+      },
+    );
+    expect(api.deleteVideoTracks).not.toHaveBeenCalled();
+    expect(originalConfirm).not.toHaveBeenCalled();
+    expect(removeMachine).toHaveFocus();
+    originalConfirm.mockRestore();
+    expect(
+      screen.getByRole("button", { name: "Add keyframe at frame 0" }),
+    ).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Hide class Fish" }));
+    expect(
+      screen.queryByLabelText("Segmentation mask 1 for track 8"),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "Save track" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Show class Fish" }));
+    expect(
+      screen.getByLabelText("Segmentation mask 1 for track 8"),
+    ).toBeVisible();
 
     const maskEditor = screen.getByLabelText("Mask polygons for frame 0");
     fireEvent.change(maskEditor, {
@@ -766,6 +968,11 @@ describe("VideoTrackingWorkspace", () => {
       },
     });
     fireEvent.blur(maskEditor);
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(
+      screen.getByLabelText("Segmentation mask 1 for track 8"),
+    ).toHaveAttribute("points", "110,130 390,140 380,360");
+    fireEvent.click(screen.getByRole("button", { name: "Redo" }));
     fireEvent.click(screen.getByRole("button", { name: "Save track" }));
 
     await waitFor(() => expect(api.updateVideoTrack).toHaveBeenCalledTimes(1));
@@ -793,7 +1000,7 @@ describe("VideoTrackingWorkspace", () => {
     vi.mocked(poseInteropApi.importPoseInteroperability).mockResolvedValue({
       schema_version: "pose-interoperability-import-0001",
       video_id: "video-1",
-      format: "slp",
+      format: "nwb",
       created_track_ids: ["imported-track-1"],
       track_count: 1,
       keyframe_count: 2,
@@ -809,7 +1016,7 @@ describe("VideoTrackingWorkspace", () => {
       await screen.findByRole("heading", { name: "Pose interoperability" }),
     ).toBeInTheDocument();
 
-    const poseFile = new File(["pose"], "external.slp", {
+    const poseFile = new File(["pose"], "external.nwb", {
       type: "application/octet-stream",
     });
     fireEvent.change(
@@ -835,7 +1042,7 @@ describe("VideoTrackingWorkspace", () => {
     await waitFor(() =>
       expect(poseInteropApi.importPoseInteroperability).toHaveBeenCalledWith(
         "video-1",
-        "slp",
+        "nwb",
         poseFile,
         "class-1",
         true,
@@ -959,6 +1166,7 @@ describe("VideoTrackingWorkspace", () => {
           end_location: location,
           distance_m: 5,
           speed_m_s: 5,
+          initial_bearing_deg: null,
           cumulative_distance_m: 5,
           speed_valid: true,
           invalid_reason: null,
@@ -1099,7 +1307,7 @@ it("blocks pose inference until the ReefVision landmark schema is saved", async 
   expect(screen.getByText("Pose landmark schema")).toBeInTheDocument();
 });
 
-it("shows SLEAP-NN instance tracking controls without Ultralytics tracker knobs", async () => {
+it("preserves historical SLEAP-NN metadata but blocks active execution", async () => {
   vi.mocked(api.getTrackingModels).mockResolvedValue([
     {
       id: "sleap-pose-model",
@@ -1141,18 +1349,18 @@ it("shows SLEAP-NN instance tracking controls without Ultralytics tracker knobs"
   renderWorkspace();
 
   expect(
-    await screen.findByText("SLEAP-NN animal-instance tracking"),
+    await screen.findByText("Historical SLEAP-NN model unavailable"),
   ).toBeInTheDocument();
   expect(
-    screen.getByText(/fixed-window OKS\/Hungarian tracking/),
+    screen.getByText(/retired pending an authoritative license resolution/),
   ).toBeInTheDocument();
   expect(screen.queryByLabelText("Tracker")).not.toBeInTheDocument();
   expect(screen.queryByLabelText("Detector IoU")).not.toBeInTheDocument();
   expect(
     screen.getByRole("button", {
-      name: "Run SLEAP-NN pose + instance tracking",
+      name: "SLEAP-NN execution unavailable",
     }),
-  ).toBeEnabled();
+  ).toBeDisabled();
 });
 
 it("publishes timeline context and handles inspector seek commands without moving scientific ownership", async () => {
@@ -1202,5 +1410,113 @@ it("publishes timeline context and handles inspector seek commands without movin
 
   expect(await screen.findByTestId("mock-active-map-frame")).toHaveTextContent(
     "42",
+  );
+});
+
+const registeredPoseModel = {
+  id: "reefpose-model-1",
+  project_id: project.id,
+  purpose: "detector",
+  display_name: "Fish ReefPose-S",
+  source_filename: "best.pt",
+  managed_path: "projects/project-1/models/best.pt",
+  sha256: "f".repeat(64),
+  file_size_bytes: 4096,
+  framework: "pytorch",
+  task: "pose",
+  provider_name: "reefpose",
+  provider_version: "1",
+  class_map_json: {},
+  input_size_json: { width: 256, height: 256 },
+  metadata_json: {
+    pose_landmark_schema: {
+      schema_id: "schema-1",
+      schema_revision: 1,
+      content_hash: "a".repeat(64),
+      groups: [{ name: "head", count: 1 }],
+      expanded_labels: ["head"],
+      keypoint_count: 1,
+      allows_repeated_labels: false,
+    },
+  },
+  notes: null,
+  created_at: "2026-11-07T00:00:00Z",
+  updated_at: "2026-11-07T00:00:00Z",
+};
+
+it("prepares guided pose inference in the actual tracking controls without running a job", async () => {
+  vi.mocked(api.getTrackingModels).mockResolvedValue([
+    {
+      ...registeredPoseModel,
+      id: "other-reefpose-model",
+      display_name: "Other ReefPose",
+    },
+    registeredPoseModel,
+  ]);
+  renderWorkspace({ entryIntent: "pose" });
+  const selector = await screen.findByLabelText("Tracking model");
+  await waitFor(() => expect(selector).toHaveValue("other-reefpose-model"));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Review guided inference selection",
+    }),
+  );
+  expect(selector).toHaveValue(registeredPoseModel.id);
+  expect(selector).toHaveFocus();
+  expect(api.createVideoTrackingJob).not.toHaveBeenCalled();
+});
+
+it("selects a registered pose model from a Model Hub workspace command", async () => {
+  let resolveModels!: (
+    models: Awaited<ReturnType<typeof api.getTrackingModels>>,
+  ) => void;
+  vi.mocked(api.getTrackingModels).mockReturnValue(
+    new Promise((resolve) => {
+      resolveModels = resolve;
+    }),
+  );
+  const handled = vi.fn();
+  renderWorkspace({
+    workspaceCommand: {
+      id: 9,
+      type: "select_model",
+      modelId: "reefpose-model-1",
+    },
+    onWorkspaceCommandHandled: handled,
+  });
+
+  expect(handled).not.toHaveBeenCalled();
+  resolveModels([registeredPoseModel]);
+  await waitFor(() => expect(handled).toHaveBeenCalledWith(9));
+  expect(await screen.findByLabelText("Tracking model")).toHaveValue(
+    "reefpose-model-1",
+  );
+});
+
+it("opens a non-first source video when its managed list arrives after navigation", async () => {
+  const videos = await api.getVideos(project.id);
+  let resolveVideos!: (
+    videos: Awaited<ReturnType<typeof api.getVideos>>,
+  ) => void;
+  vi.mocked(api.getVideos).mockReturnValue(
+    new Promise((resolve) => {
+      resolveVideos = resolve;
+    }),
+  );
+  vi.mocked(api.getTrackingModels).mockResolvedValue([]);
+  const handled = vi.fn();
+  renderWorkspace({
+    workspaceCommand: { id: 10, type: "select_video", videoId: "video-2" },
+    onWorkspaceCommandHandled: handled,
+  });
+
+  expect(handled).not.toHaveBeenCalled();
+  resolveVideos([
+    ...videos,
+    { ...videos[0], id: "video-2", original_filename: "second-video.mp4" },
+  ]);
+  await waitFor(() => expect(handled).toHaveBeenCalledWith(10));
+  expect(screen.getByRole("combobox", { name: "Video" })).toHaveValue(
+    "video-2",
   );
 });

@@ -1,6 +1,6 @@
+import { mountBuiltApp } from "./mountBuiltApp";
+import { openProjectTool } from "./workspaceNavigation";
 import { expect, test } from "@playwright/test";
-import { readFile, readdir } from "node:fs/promises";
-import path from "node:path";
 
 // Browser-generated, decodable PNGs exercise the viewer without requiring
 // network image fixtures or changing scientific source-image metadata.
@@ -96,37 +96,9 @@ test("initial image and gallery scrolling", async ({ page }) => {
     }
   });
 
-  const assetDirectory = path.resolve("dist/assets");
-  const assets = await readdir(assetDirectory);
-  const scriptName = assets.find(
-    (name) => name.startsWith("index-") && name.endsWith(".js"),
-  );
-  const styleName = assets.find((name) => name.endsWith(".css"));
-  if (!scriptName || !styleName) {
-    throw new Error("Built Vite assets are missing");
-  }
-
-  const [script, style] = await Promise.all([
-    readFile(path.join(assetDirectory, scriptName), "utf8"),
-    readFile(path.join(assetDirectory, styleName), "utf8"),
-  ]);
-  await page.route("http://127.0.0.1:8000/", (route) =>
-    route.fulfill({
-      contentType: "text/html",
-      body: '<main id="root"></main>',
-    }),
-  );
-  await page.goto("http://127.0.0.1:8000/");
-
-  const packageJson = await readFile(path.resolve("package.json"), "utf8");
-  const pkg: { version: string } = JSON.parse(packageJson);
-  await page.evaluate((version) => {
-    const onboardingKey = "reefvision.onboarding.dismissed." + version;
-    window.localStorage.setItem(onboardingKey, "true");
-  }, pkg.version);
-  await page.addStyleTag({ content: style });
-  await page.addScriptTag({ content: script, type: "module" });
+  await mountBuiltApp(page);
   await page.getByRole("button", { name: /CPT Coral Study/ }).click();
+  await openProjectTool(page, "Media", "Images & annotation");
 
   const workbench = page.getByRole("region", { name: "Image workbench" });
   const focused = workbench.locator(".rv-media-canvas img");

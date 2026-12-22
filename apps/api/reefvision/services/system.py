@@ -12,14 +12,16 @@ from pathlib import Path
 from uuid import uuid4
 
 from alembic.config import Config
-from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from alembic.util import CommandError
 from sqlalchemy import Engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from reefvision import __version__
 from reefvision.config import Settings
+from reefvision.db.legacy_sqlite_lineage import read_migration_heads
+from reefvision.db.migration_lineage import resolve_legacy_revision
 from reefvision.db.models import Job
 from reefvision.desktop import resolve_alembic_paths
 from reefvision.domain.errors import NotFoundError, ValidationError
@@ -53,6 +55,7 @@ class MigrationSnapshot:
     current_schema_revision: str | None
     expected_schema_revision: str | None
     pending_revisions: list[str]
+    blocking_detail: str | None = None
 
 
 class SystemService:
@@ -110,7 +113,8 @@ class SystemService:
             warnings.append("The database has not been initialized with an Alembic revision yet.")
         if snapshot.schema_status == "database_newer_than_code":
             blocking_issues.append(
-                "The database revision is not recognized by this ReefVision build."
+                snapshot.blocking_detail
+                or "The database revision is not recognized by this ReefVision build."
             )
 
         disk_free_bytes: int | None = None
@@ -331,22 +335,43 @@ class SystemService:
         )
         database_path = self._database_path()
         database_exists = bool(database_path and database_path.is_file())
+        current_heads: tuple[str, ...] = ()
+        blocking_detail = None
         with self.engine.connect() as connection:
-            context = MigrationContext.configure(connection)
-            current_revision = context.get_current_revision()
+            try:
+                current_heads = read_migration_heads(connection)
+                alias = resolve_legacy_revision(connection, current_heads)
+            except CommandError as exc:
+                blocking_detail = str(exc)
+                recognized = False
+                applied = set()
+            else:
+                effective_heads = (alias,) if alias is not None else current_heads
+                recognized = all(head in ordered_revisions for head in effective_heads)
+                applied = (
+                    {
+                        revision.revision
+                        for revision in script.iterate_revisions(
+                            effective_heads, "base", inclusive=True
+                        )
+                    }
+                    if effective_heads and recognized
+                    else set()
+                )
 
-        if current_revision == head_revision:
-            status: SchemaStatus = "up_to_date"
+        current_revision = current_heads[0] if len(current_heads) == 1 else None
+        if not recognized:
+            status: SchemaStatus = "database_newer_than_code"
             pending = []
-        elif current_revision is None:
+        elif not current_heads:
             status = "uninitialized"
             pending = ordered_revisions
-        elif current_revision in ordered_revisions:
-            status = "migration_required"
-            pending = ordered_revisions[ordered_revisions.index(current_revision) + 1 :]
-        else:
-            status = "database_newer_than_code"
+        elif current_revision == head_revision:
+            status = "up_to_date"
             pending = []
+        else:
+            status = "migration_required"
+            pending = [revision for revision in ordered_revisions if revision not in applied]
 
         return MigrationSnapshot(
             schema_status=status,
@@ -354,9 +379,12 @@ class SystemService:
             current_schema_revision=current_revision,
             expected_schema_revision=head_revision,
             pending_revisions=pending,
+            blocking_detail=blocking_detail,
         )
 
     def _compatibility_details(self, snapshot: MigrationSnapshot) -> list[str]:
+        if snapshot.blocking_detail:
+            return [snapshot.blocking_detail]
         if snapshot.schema_status == "up_to_date":
             return ["The database schema matches the current ReefVision code."]
         if snapshot.schema_status == "uninitialized":

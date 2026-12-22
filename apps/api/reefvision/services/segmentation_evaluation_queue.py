@@ -35,10 +35,15 @@ class SegmentationEvaluationQueueService:
         incumbent_model_id: str | None = None,
         minimum_images: int = 2,
         minimum_masks: int = 2,
+        external_incumbent_diagnostic: bool = False,
         minimum_mask_map50: float = 0.5,
         minimum_gain: float = 0.0,
     ) -> Job:
         """Persist one waiting evaluation plus its isolated queued child jobs."""
+        if external_incumbent_diagnostic and (split != "validation" or not incumbent_model_id):
+            raise ValidationError(
+                "External-incumbent diagnostics require a paired validation split"
+            )
         if incumbent_model_id is not None and incumbent_model_id == candidate_model_id:
             raise ValidationError("Candidate and incumbent must be different segmentation models")
         holdout = SegmentationHoldoutService(self.session, self.settings).prepare(
@@ -65,6 +70,7 @@ class SegmentationEvaluationQueueService:
                 dataset_version_id,
                 holdout,
                 same_dataset_required=False,
+                external_incumbent_diagnostic=external_incumbent_diagnostic,
             )
             if incumbent_model_id is not None
             else None
@@ -118,6 +124,7 @@ class SegmentationEvaluationQueueService:
         self.session.flush()
         record.request_json = {
             "task": "segment",
+            "external_incumbent_diagnostic": external_incumbent_diagnostic,
             "dataset_version_id": dataset_version_id,
             "manifest_sha256": version.manifest_sha256,
             "split": split,

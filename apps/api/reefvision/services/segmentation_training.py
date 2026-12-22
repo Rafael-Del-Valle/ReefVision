@@ -58,9 +58,10 @@ class SegmentationTrainingService(TrainingService):
                 supports_tuning=False,
                 supports_packaged_desktop=True,
                 warning=(
-                    "Detection and polygon instance-segmentation training are "
-                    "available. Raster masks remain reserved for the "
-                    "semantic-segmentation provider slice."
+                    "Detection and polygon instance-segmentation training are available. "
+                    "YOLO requires training polygons. Mixed datasets can also include "
+                    "brush masks that convert to a single polygon. Preserve original "
+                    "mask pixels with a lossless export."
                 ),
                 architectures=sorted(
                     architectures,
@@ -203,22 +204,6 @@ class SegmentationTrainingService(TrainingService):
             if resolved_catalog_selection is not None
             else payload.architecture or ""
         )
-        available_architectures = {
-            item.architecture_id for item in self._cached_ultralytics_segment_architectures()
-        }
-        if not architecture:
-            blockers.append(
-                "Choose a local Ultralytics segmentation architecture before launching training"
-            )
-        elif not _ultralytics_architecture_available(
-            architecture,
-            available_architectures,
-        ):
-            blockers.append(
-                "The selected segmentation architecture is not available in the "
-                "installed pinned Ultralytics package"
-            )
-
         if payload.precision not in TRAINING_PRECISIONS:
             blockers.append("Supported precision modes are fp32 and amp")
 
@@ -232,6 +217,23 @@ class SegmentationTrainingService(TrainingService):
             if resolved_catalog_selection is not None
             else payload.initial_checkpoint_model_id
         )
+        if initial_checkpoint_source != "registered_model":
+            available_architectures = {
+                item.architecture_id for item in self._cached_ultralytics_segment_architectures()
+            }
+            if not architecture:
+                blockers.append(
+                    "Choose a local Ultralytics segmentation architecture before launching training"
+                )
+            elif not _ultralytics_architecture_available(
+                architecture,
+                available_architectures,
+            ):
+                blockers.append(
+                    "The selected segmentation architecture is not available in the "
+                    "installed pinned Ultralytics package"
+                )
+
         if initial_checkpoint_source == "registered_model":
             if not initial_checkpoint_model_id:
                 blockers.append(

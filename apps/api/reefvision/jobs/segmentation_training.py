@@ -23,12 +23,14 @@ from reefvision.db.models import (
 )
 from reefvision.jobs.training import (
     _append_log,
+    _discover_training_artifacts,
     _last_metrics,
     _on_fit_epoch_end,
     _on_train_end,
     _on_train_start,
     _package_versions_snapshot,
     _read_results_csv,
+    _read_results_table,
     _relative_to_data_dir,
     _resolve_model_source,
 )
@@ -41,7 +43,9 @@ from reefvision.ml.dependencies import (
     require_provider_ready,
 )
 from reefvision.ml.providers import resolve_torch_device
-from reefvision.storage.projects import resolve_managed_project_path
+from reefvision.repositories.dataset_versions import DatasetVersionRepository
+from reefvision.storage.models import hash_model_file
+from reefvision.storage.projects import filesystem_io_path, resolve_managed_project_path
 from reefvision.storage.segmentation_exports import (
     write_yolo_segmentation_export,
 )
@@ -100,6 +104,11 @@ def process_segmentation_training_job(
             )
             if project is None or version_row is None:
                 raise RuntimeError("Training run references missing project or dataset version")
+            feedback_blocker = DatasetVersionRepository(session).feedback_training_blocker(
+                version_row
+            )
+            if feedback_blocker:
+                raise RuntimeError(feedback_blocker)
             if run.task != SEGMENTATION_TASK:
                 raise RuntimeError("Segmentation worker received a non-segmentation training run")
             if dict(run.tuning_config_json).get("mode", "disabled") != "disabled":
@@ -142,7 +151,7 @@ def process_segmentation_training_job(
                 for image in images
             }
             for image_id, path in image_paths.items():
-                if not path.is_file():
+                if not filesystem_io_path(path).is_file():
                     raise FileNotFoundError(
                         f"Managed source image is missing for training: {image_id}"
                     )
@@ -219,7 +228,7 @@ def process_segmentation_training_job(
         from ultralytics import YOLO
 
         cancellation_requested = {"value": False}
-        model = YOLO(checkpoint_source)
+        model = YOLO(str(filesystem_io_path(Path(checkpoint_source))))
         model.add_callback(
             "on_fit_epoch_end",
             lambda trainer: _on_fit_epoch_end(
@@ -345,6 +354,8 @@ def process_segmentation_training_job(
                     _relative_to_data_dir(settings, last_ckpt) if last_ckpt.is_file() else None
                 ),
                 "mask_metrics": mask_metrics,
+                "native_results_rows": _read_results_table(results_csv),
+                "artifacts": _discover_training_artifacts(settings, save_dir),
             }
             run.result_checkpoint_path = (
                 _relative_to_data_dir(settings, best_ckpt)
@@ -365,6 +376,17 @@ def process_segmentation_training_job(
                     (f"[{datetime.now(UTC).isoformat()}] segmentation training cancelled"),
                 )
             else:
+                if not run.result_checkpoint_path:
+                    raise RuntimeError("Segmentation training finished without a checkpoint")
+                checkpoint = resolve_managed_project_path(settings, run.result_checkpoint_path)
+                digest, size_bytes = hash_model_file(checkpoint)
+                if not size_bytes:
+                    raise RuntimeError("Segmentation training produced an empty checkpoint")
+                run.artifact_manifest_json = {
+                    **run.artifact_manifest_json,
+                    "result_checkpoint_sha256": digest,
+                    "result_checkpoint_size_bytes": size_bytes,
+                }
                 job.status = "succeeded"
                 job.progress_current = max(job.progress_total, 1)
                 job.result_json = {

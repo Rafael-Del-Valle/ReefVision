@@ -143,14 +143,14 @@ foreach ($result in $results) {
     $lines.Add("| $($result.Name) | **$($result.Result)** | $escapedNotes |")
 }
 $lines.Add("")
-$lines.Add(
+$lines.Add($(
     if ($overall -eq "PASS") {
         "Phase 3E source-mode acceptance passed at this commit."
     }
     else {
         "Phase 3E remains incomplete. Resolve every FAIL or BLOCKED item and rerun."
     }
-)
+))
 Set-Content -Path $ReportPath -Value $lines -Encoding UTF8
 Write-Host "`nAcceptance report: $ReportPath" -ForegroundColor Green
 Write-Host "Overall result: $overall" -ForegroundColor $(if ($overall -eq "PASS") { "Green" } else { "Yellow" })

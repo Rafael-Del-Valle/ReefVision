@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 import reefvision.jobs.inference as inference_module
 import reefvision.ml.assist_runtime as assist_runtime_module
-from reefvision.db.models import Job, PredictionProposal
+from reefvision.db.models import Job, ModelRegistration, PredictionProposal
 from reefvision.jobs.inference import process_inference_job
 from reefvision.jobs.worker import recover_interrupted_jobs
 from reefvision.ml.providers import (
@@ -18,6 +18,7 @@ from reefvision.ml.providers import (
     DetectionModelMetadata,
     DetectionPrediction,
     PixelBox,
+    PoseKeypointPrediction,
 )
 from reefvision.services.models import ModelService
 from reefvision.tests.test_annotations import create_project, import_one
@@ -28,8 +29,19 @@ VALID_ASSIST_MASK_PNG_BASE64 = (
 )
 
 
+def approve_generated_checkpoint(
+    client: TestClient, project_id: str, model_id: str, digest: str
+) -> None:
+    """Record local approval for fixture bytes inserted directly into the registry."""
+    approved = client.post(
+        f"/api/v1/projects/{project_id}/models/{model_id}/approve-checkpoint",
+        json={"sha256": digest},
+    )
+    assert approved.status_code == 200, approved.text
+
+
 class FakeDetectorRegistrationProvider:
-    provider_name = "fake_detector"
+    provider_name = "ultralytics"
     provider_version = "test"
 
     def inspect_model(self, model_path: Any) -> DetectionModelMetadata:
@@ -56,7 +68,7 @@ class FakeDetectorRegistrationProvider:
 
 
 class FakeDetectorWorkerProvider:
-    provider_name = "fake_detector"
+    provider_name = "ultralytics"
     provider_version = "test"
 
     def load_model(self, model_path: Any, device: str) -> None:
@@ -75,6 +87,59 @@ class FakeDetectorWorkerProvider:
 
     def unload_model(self) -> None:
         return None
+
+
+class FakePoseRegistrationProvider(FakeDetectorRegistrationProvider):
+    provider_name = "reefpose"
+
+    def inspect_model(self, model_path: Any) -> DetectionModelMetadata:
+        metadata = super().inspect_model(model_path)
+        return DetectionModelMetadata(
+            framework="reefpose",
+            task="pose",
+            provider_name=self.provider_name,
+            provider_version=self.provider_version,
+            class_labels=metadata.class_labels,
+            input_size=metadata.input_size,
+            metadata={
+                "reefpose_anatomy_schema": {
+                    "schema_id": "schema-1",
+                    "schema_revision": 1,
+                    "integrity_hash": "a" * 64,
+                }
+            },
+        )
+
+
+class FakePoseWorkerProvider(FakeDetectorWorkerProvider):
+    provider_name = "reefpose"
+
+    def predict(self, image_path: Any, settings: Any) -> list[DetectionPrediction]:
+        assert image_path.exists()
+        return [
+            DetectionPrediction(
+                label="soft coral",
+                class_index=0,
+                confidence=0.91,
+                box=PixelBox(x_min=5, y_min=4, x_max=32, y_max=28),
+                keypoints=(
+                    PoseKeypointPrediction(
+                        landmark_id="bell",
+                        name="bell_center",
+                        occurrence_index=0,
+                        x=18.0,
+                        y=14.0,
+                        confidence=0.88,
+                        visibility_state="visible",
+                    ),
+                ),
+                pose_schema={
+                    "schema_id": "schema-1",
+                    "schema_revision": 1,
+                    "integrity_hash": "a" * 64,
+                },
+            )
+        ]
 
 
 class FakeAssistRegistrationProvider:
@@ -131,7 +196,7 @@ def register_model(
     response = client.post(
         f"/api/v1/projects/{project_id}/models/register",
         files={"file": (filename, b"fixture-model", "application/octet-stream")},
-        data={"purpose": purpose, "display_name": display_name},
+        data={"purpose": purpose, "display_name": display_name, "trust_checkpoint": "true"},
     )
     assert response.status_code == 200, response.text
     return cast(dict[str, Any], response.json())
@@ -172,6 +237,107 @@ def test_register_model_and_create_inference_job(
     assert payload["job_type"] == "inference"
     assert payload["status"] == "queued"
     assert payload["progress_total"] == 1
+
+
+@pytest.mark.parametrize("existing_job", [False, True])
+def test_retired_pose_inference_cannot_start_or_remain_running(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, existing_job: bool
+) -> None:
+    monkeypatch.setattr(
+        ModelService,
+        "_provider_for_purpose",
+        lambda self, purpose: FakePoseRegistrationProvider(),
+    )
+    project = create_project(client)
+    image_id = import_one(client, project["id"])["successful"][0]["image_id"]
+    model = register_model(
+        client,
+        project["id"],
+        purpose="detector",
+        filename="pose-fixture.pt",
+        display_name="Historical tracking model",
+    )
+    endpoint = f"/api/v1/projects/{project['id']}/inference-jobs"
+    payload = {"model_id": model["id"], "image_ids": [image_id], "device": "cpu"}
+    job_id = None
+    if existing_job:
+        queued = client.post(endpoint, json=payload)
+        assert queued.status_code == 200, queued.text
+        job_id = queued.json()["id"]
+    app = cast(FastAPI, client.app)
+    with app.state.session_factory() as session:
+        registered = session.get(ModelRegistration, model["id"])
+        assert registered is not None
+        registered.provider_name = "sleap_nn"
+        registered.framework = "sleap_nn"
+        registered.provider_version = "0.3.3"
+        registered.metadata_json = {
+            **registered.metadata_json,
+            "historical_provider_receipt": "preserve the original registration",
+        }
+        session.commit()
+    record_path = f"/api/v1/models/{model['id']}"
+    historical = client.get(record_path).json()
+    assert historical["provider_name"] == "sleap_nn"
+
+    if job_id is None:
+        refused = client.post(endpoint, json=payload)
+        assert refused.status_code == 400, (refused.status_code, refused.json().get("status"))
+        assert "retired" in refused.json()["detail"]
+        with app.state.session_factory() as session:
+            assert session.scalar(select(Job).where(Job.job_type == "inference")) is None
+    else:
+        assert process_inference_job(app.state.settings, app.state.session_factory, job_id) is False
+        failed = client.get(f"/api/v1/jobs/{job_id}").json()
+        assert failed["status"] == "failed"
+        assert "retired" in failed["error_message"]
+        assert failed["completed_at"] is not None
+        assert not client.get(f"/api/v1/images/{image_id}/prediction-proposals").json()["items"]
+
+    assert client.get(record_path).json() == historical
+
+
+def test_reefpose_registration_job_execution_persists_landmark_provenance(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        ModelService,
+        "_provider_for_purpose",
+        lambda self, purpose: FakePoseRegistrationProvider(),
+    )
+    monkeypatch.setattr(
+        inference_module,
+        "detection_provider_for_name",
+        lambda provider_name: FakePoseWorkerProvider(),
+    )
+    project = create_project(client)
+    report = import_one(client, project["id"])
+    image_id = report["successful"][0]["image_id"]
+    model = register_model(
+        client,
+        project["id"],
+        purpose="detector",
+        filename="reefpose.pt",
+        display_name="ReefPose Fixture",
+    )
+
+    response = client.post(
+        f"/api/v1/projects/{project['id']}/inference-jobs",
+        json={"model_id": model["id"], "image_ids": [image_id], "device": "cpu"},
+    )
+
+    assert response.status_code == 200, response.text
+    app = cast(FastAPI, client.app)
+    processed = process_inference_job(
+        app.state.settings, app.state.session_factory, response.json()["id"]
+    )
+    assert processed, client.get(f"/api/v1/jobs/{response.json()['id']}").text
+    proposals = client.get(f"/api/v1/images/{image_id}/prediction-proposals").json()["items"]
+    assert len(proposals) == 1
+    provenance = proposals[0]["provenance_json"]
+    assert provenance["pose_landmarks"][0]["landmark_id"] == "bell"
+    assert provenance["pose_landmarks"][0]["confidence"] == 0.88
+    assert provenance["pose_schema"]["schema_id"] == "schema-1"
 
 
 def test_inference_job_creates_pending_proposal_and_acceptance_records_provenance(
@@ -441,7 +607,7 @@ def test_assist_box_prompt_accepts_selected_prediction_as_provenance_source(
                 "application/octet-stream",
             )
         },
-        data={"purpose": "assist", "display_name": "Fixture SAM"},
+        data={"purpose": "assist", "display_name": "Fixture SAM", "trust_checkpoint": "true"},
     )
     assert assist_response.status_code == 200, assist_response.text
     assist_model = cast(dict[str, Any], assist_response.json())

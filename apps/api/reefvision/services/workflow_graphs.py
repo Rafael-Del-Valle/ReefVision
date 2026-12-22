@@ -8,13 +8,18 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from reefvision.config import Settings
 from reefvision.db.models import (
     DatasetVersion,
     LabelClass,
     ModelRegistration,
+    ModelRuntimeSelection,
+    PoseTrainingDataset,
     Project,
     VideoAsset,
 )
+from reefvision.domain.errors import ValidationError
+from reefvision.schemas.review_queues import parse_workflow_review_weights
 from reefvision.schemas.workflow_graphs import (
     WorkflowEdge,
     WorkflowGraphIssue,
@@ -22,10 +27,19 @@ from reefvision.schemas.workflow_graphs import (
     WorkflowGraphRequest,
     WorkflowGraphValidationResponse,
     WorkflowNodeDefinitionResponse,
+    WorkflowNodeInstance,
     WorkflowPlanInputBinding,
     WorkflowPlanStep,
 )
 from reefvision.services.workflow_node_registry import workflow_node_registry
+from reefvision.services.workflow_plugins import MEASUREMENT_REVIEW, plugin_plan_issue
+from reefvision.services.workflow_plugins import NODE as PLUGIN_MEASUREMENT
+from reefvision.services.workflow_pose_sources import (
+    resolve_frozen_pose_dataset,
+    verify_pose_dataset_separation,
+    verify_reserved_pose_video,
+    verify_video_source_pin,
+)
 from reefvision.services.workflow_vlm import SUPPORTED_VLM_PROVIDERS
 
 SUPPORTED_GRAPH_SCHEMA = "workflow-graph-0001"
@@ -50,11 +64,48 @@ _MODEL_PURPOSES_BY_NODE: dict[str, set[str]] = {
     "video_tracking": {"detector", "segmenter"},
     "pose_inference": {"detector"},
     "pose_model_training": {"detector"},
+    "pose_model_evaluation": {"detector"},
 }
 
 _ACTIONS: dict[str, str] = {
+    "multimodal_study_replay": "Recompute a frozen paired acoustic and optical survey.",
+    "reefpose_appearance_replay": "Recompute a frozen appearance study and its held-out scores.",
+    "reefpose_reference_source": "Freeze or resolve an independent scientific reference revision.",
+    "reefpose_scientific_validation": "Score original pose outputs and persist a report.",
     "project_source": "Resolve the project selected in the API route.",
+    "scientific_records_source": (
+        "Load explicit project scientific records and verify their immutable checksums."
+    ),
+    "computed_metric": (
+        "Evaluate a safe unit-aware metric definition and persist the provenance-complete result."
+    ),
+    "annotation_aggregate": (
+        "Count reviewed annotation evidence using explicit images and an independence contract."
+    ),
+    "mask_coverage": (
+        "Calculate verified-mask union area and explicit image or ROI coverage denominators."
+    ),
+    "annotation_comparison": (
+        "Compare explicit annotation sources with class-aware deterministic IoU matching."
+    ),
+    "geographic_pairwise": (
+        "Measure WGS84 distance and initial bearing between two explicit geographic endpoints."
+    ),
+    "environmental_threshold": (
+        "Find bounded QC-eligible threshold samples with provenance, without event inference."
+    ),
+    "current_streamline_analysis": (
+        "Persist deterministic streamlines through one frozen QC-compatible current field."
+    ),
+    "lunar_context_analysis": "Persist deterministic offline lunar context.",
+    "tidal_context_analysis": "Persist bounded observed and predicted NOAA tidal context.",
+    "event_window_analysis": "Create explicit windows around saved threshold samples.",
+    "observation_environment_join": (
+        "Join explicit biological records to bounded environmental records."
+    ),
+    "lagged_comparison": "Re-match a saved environmental join at explicit descriptive lags.",
     "project_images": "Resolve project images using the configured filters.",
+    "scientific_heatmap": "Persist an image's scientific heatmap with its source evidence.",
     "dataset_version_source": "Load one immutable dataset version and its image membership.",
     "dataset_version_create": (
         "Freeze current reviewed project state into a new immutable dataset version."
@@ -107,6 +158,28 @@ _ACTIONS: dict[str, str] = {
         "and identity-break provenance."
     ),
     "pose_review_gate": ("Pause until temporal pose state has explicit scientist review."),
+    "pose_identity_association": (
+        "Associate pose instances into auditable, persistent animal identities."
+    ),
+    "pose_identity_review_gate": (
+        "Pause until multi-animal identity assignments have explicit scientist review."
+    ),
+    "pose_identity_evaluation": (
+        "Evaluate reviewed animal identities against immutable verified identity truth."
+    ),
+    "pose_identity_export": "Export reviewed identities and scientific evaluation provenance.",
+    "anatomical_measurement": (
+        "Calculate immutable anatomical time series from reviewed animal identities."
+    ),
+    "biological_event_detection": (
+        "Detect complete and partial biological movement candidates with deterministic hysteresis."
+    ),
+    "biological_event_review_gate": (
+        "Pause until every retained biological event candidate has scientist disposition."
+    ),
+    "biological_movement_export": (
+        "Export reviewed measurements, event revisions, and integrity provenance."
+    ),
     "behavior_dynamics": (
         "Calculate deterministic behavior dynamics from scientist-reviewed tracks."
     ),
@@ -119,19 +192,77 @@ _ACTIONS: dict[str, str] = {
     "pose_training_dataset_freeze": (
         "Freeze only verified pose candidates into immutable Phase 9 training truth."
     ),
+    "pose_training_dataset": (
+        "Resolve one existing immutable scientist-verified pose training dataset."
+    ),
     "pose_training_export": (
         "Export the immutable pose dataset through the validated Phase 9 exporters."
     ),
     "pose_model_training": (
-        "Retrain an Ultralytics pose checkpoint from immutable scientist-verified pose truth."
+        "Train a provider-native pose checkpoint from immutable scientist-verified pose truth."
+    ),
+    "pose_model_evaluation": (
+        "Compare registered pose models on immutable scientist-verified held-out truth."
     ),
     "project_exchange_export": "Build a Phase 9 checksummed project exchange export inline.",
+    "ecology_coral_skeleton": "Extract coral segments from a project-owned verified mask.",
+    "ecology_coral_growth": "Calculate 2D coral growth from reviewed correspondence.",
+    "ecology_verified_analysis": "Recalculate a reviewed ecological analysis.",
+    "paired_growth_contrast": "Compare two planned UTC visits from reviewed growth.",
+    "reviewed_study_design": "Replay the pinned study design and its reviewed growth evidence.",
+    "paired_model_comparison": "Recompute the paired independent-group comparison.",
+    "research_reproducibility_package": "Reopen the verified research package proof.",
+    "ecology_event_summary": "Calculate or replay an event summary from reviewed evidence.",
+    "scientific_comparison": "Calculate or replay agreement on frozen held-out evidence.",
+    "research_publication_figure": "Create or reopen a figure and table with its source.",
+    "image_acquisition_quality": "Measure acquisition quality and retain reviewable image flags.",
+    "field_capture_reconcile": "Reconcile the sealed field batch and retain its review receipt.",
+    "acquisition_source_capture": "Capture one observation from a pinned acquisition source.",
+    "acquisition_capture_replay": "Read one preserved observation from its acquisition receipt.",
+    "monitoring_assessment": "Assess pinned source observations and propose alerts.",
+    "monitoring_project_summary": "Read a saved monitoring comparison and its attributed reviews.",
+    "bioacoustic_report": "Replay a reviewed bioacoustic report and its declared clock alignment.",
+    "multispectral_index": "Verify original bands and recompute the saved reflectance index.",
+    "detectability_assessment": "Read a frozen detectability estimate and its reviewed evidence.",
+    "workflow_schedule_receipt": "Verify one completed schedule occurrence and its artifacts.",
+    "underwater_adjustment": "Verify and replay the original and output of one saved adjustment.",
+    PLUGIN_MEASUREMENT: "Verify the package and original image, then save the derived measurement.",
+    MEASUREMENT_REVIEW: "Wait for an explicit acknowledgement of the measured records.",
+    "domain_shift_report": "Replay a pinned domain shift report and acquisition-group declaration.",
+    "temporal_reefpose_dataset": "Freeze or load a recording-group-split temporal pose dataset.",
+    "temporal_reefpose_training": "Train or replay a native temporal pose checkpoint.",
+    "temporal_reefpose_inference": "Refine video pose observations for explicit review.",
+    "temporal_reefpose_evaluation": "Compare frame and temporal pose on frozen test recordings.",
+    "ecology_connected_branch_preview": (
+        "Preview an attached coral centerline segment without changing saved geometry."
+    ),
+    "ecology_identity_registry_source": (
+        "Snapshot versioned project-owned organism identities; scientist review remains required."
+    ),
+    "ecology_population_csv_export": (
+        "Export unverified, unit-balanced ecological population summaries with QC exclusions."
+    ),
+    "ecology_measurement_csv_export": (
+        "Export source-linked projected measurements with rechecked QC; "
+        "retain unverified evidence and scientist review."
+    ),
+    "ecology_longitudinal_analysis": (
+        "Analyze repeated organism observations; label source evidence unverified."
+    ),
+    "ecology_paired_count_comparison": (
+        "Compare human-model counts without claiming verified agreement."
+    ),
+    "ecology_paired_count_csv_export": (
+        "Export source-linked human-model CSV with unverified evidence and review restrictions."
+    ),
+    "qc_review_queue": "Create a persistent, auditable queue requiring human review.",
 }
 
 
 class WorkflowGraphService:
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, settings: Settings | None = None) -> None:
         self.session = session
+        self.settings = settings
         self.registry = workflow_node_registry()
 
     def node_registry(self) -> list[WorkflowNodeDefinitionResponse]:
@@ -219,7 +350,7 @@ class WorkflowGraphService:
                 self._issue(
                     "error",
                     "model_scope_mismatch",
-                    "Registered model does not belong to this project",
+                    "The selected model is unavailable in this project",
                     node_id=node_id,
                 )
             )
@@ -246,6 +377,11 @@ class WorkflowGraphService:
                     node_id=node_id,
                 )
             )
+            return
+        try:
+            verify_video_source_pin(parameters.get("video_sha256"), video.sha256)
+        except ValidationError as error:
+            issues.append(self._issue("error", "video_source_stale", str(error), node_id=node_id))
 
     def _validate_vlm_node(
         self,
@@ -287,6 +423,87 @@ class WorkflowGraphService:
                 )
                 break
 
+    def _validate_frozen_pose_bindings(
+        self,
+        nodes: dict[str, WorkflowNodeInstance],
+        incoming: dict[tuple[str, str], list[WorkflowEdge]],
+        frozen: dict[str, PoseTrainingDataset],
+        issues: list[WorkflowGraphIssue],
+    ) -> None:
+        def source(node_id: str, port: str) -> WorkflowNodeInstance | None:
+            edges = incoming.get((node_id, port), [])
+            return nodes.get(edges[0].source_node_id) if len(edges) == 1 else None
+
+        def split(node_id: str) -> tuple[PoseTrainingDataset, PoseTrainingDataset] | None:
+            left = source(node_id, "dataset")
+            right = source(node_id, "validation_dataset")
+            training = frozen.get(left.node_id) if left else None
+            validation = frozen.get(right.node_id) if right else None
+            return (training, validation) if training and validation else None
+
+        for node in nodes.values():
+            if node.node_type == "pose_model_training":
+                pair = split(node.node_id)
+                try:
+                    if (
+                        node.parameters.get("require_validation_dataset") is True
+                        and source(node.node_id, "validation_dataset") is None
+                    ):
+                        raise ValidationError("Choose a separate frozen validation dataset")
+                    if pair is not None:
+                        verify_pose_dataset_separation(self.session, *pair)
+                except ValidationError as error:
+                    issues.append(
+                        self._issue(
+                            "error", "invalid_frozen_pose_split", str(error), node_id=node.node_id
+                        )
+                    )
+
+            if node.node_type != "pose_inference" or (
+                node.parameters.get("require_held_out_recording") is not True
+            ):
+                continue
+            recording = source(node.node_id, "video")
+            registration = source(node.node_id, "model")
+            training = source(registration.node_id, "training") if registration else None
+            pair = split(training.node_id) if training else None
+            try:
+                if (
+                    not recording
+                    or recording.node_type != "project_video_source"
+                    or not recording.parameters.get("video_sha256")
+                ):
+                    raise ValidationError(
+                        "Choose a held-out recording with a pinned original checksum"
+                    )
+                if (
+                    not registration
+                    or registration.node_type != "register_trained_model"
+                    or not training
+                    or training.node_type != "pose_model_training"
+                    or pair is None
+                ):
+                    raise ValidationError(
+                        "Connect native training with frozen training and validation datasets"
+                    )
+                if any(
+                    (dataset_source := source(training.node_id, port)) is None
+                    or not dataset_source.parameters.get("manifest_sha256")
+                    for port in ("dataset", "validation_dataset")
+                ):
+                    raise ValidationError("Pin the manifests of both frozen pose datasets")
+                video = self.session.get(
+                    VideoAsset, str(recording.parameters.get("video_id") or "")
+                )
+                if video is not None and video.project_id == pair[0].project_id:
+                    verify_reserved_pose_video(self.session, video, pair)
+            except ValidationError as error:
+                issues.append(
+                    self._issue(
+                        "error", "invalid_pose_held_out_recording", str(error), node_id=node.node_id
+                    )
+                )
+
     def _validate_training_node(
         self,
         node_id: str,
@@ -314,6 +531,25 @@ class WorkflowGraphService:
                 )
             )
 
+    def _validate_qc_review_queue_node(
+        self,
+        node_id: str,
+        parameters: dict[str, Any],
+        issues: list[WorkflowGraphIssue],
+    ) -> None:
+        try:
+            parse_workflow_review_weights(parameters.get("signal_weights"))
+        except ValueError:
+            issues.append(
+                self._issue(
+                    "error",
+                    "invalid_qc_signal_weights",
+                    "QC Review Queue weights must use recognized nonnegative finite "
+                    "signals with a finite positive total",
+                    node_id=node_id,
+                )
+            )
+
     def validate(
         self,
         project_id: str,
@@ -321,8 +557,10 @@ class WorkflowGraphService:
     ) -> WorkflowGraphValidationResponse:
         issues: list[WorkflowGraphIssue] = []
         referenced_model_ids: set[str] = set()
+        reviewed_models: dict[str, str] = {}
         referenced_dataset_ids: set[str] = set()
         referenced_video_ids: set[str] = set()
+        frozen: dict[str, PoseTrainingDataset] = {}
 
         project = self._project(project_id)
         if project is None:
@@ -383,6 +621,26 @@ class WorkflowGraphService:
                     issues,
                     referenced_dataset_ids,
                 )
+            elif node.node_type == "reviewed_model_runtime":
+                selection = self.session.get(
+                    ModelRuntimeSelection, str(node.parameters.get("selection_id", ""))
+                )
+                if (
+                    selection is None
+                    or selection.project_id != project_id
+                    or selection.content_sha256 != node.parameters.get("selection_sha256")
+                ):
+                    issues.append(
+                        self._issue(
+                            "error",
+                            "reviewed_model_missing",
+                            "Choose a matching reviewed configuration from this project",
+                            node_id=node.node_id,
+                        )
+                    )
+                else:
+                    reviewed_models[node.node_id] = selection.model_id
+                    referenced_model_ids.add(selection.model_id)
             elif node.node_type == "registered_model_source":
                 self._validate_model_source(
                     project_id,
@@ -399,10 +657,33 @@ class WorkflowGraphService:
                     issues,
                     referenced_video_ids,
                 )
+            elif node.node_type == "pose_training_dataset" and node.parameters.get("dataset_id"):
+                try:
+                    frozen[node.node_id] = resolve_frozen_pose_dataset(
+                        self.session, project_id=project_id, payload=node.parameters, role="source"
+                    )
+                except ValidationError as error:
+                    issues.append(
+                        self._issue(
+                            "error", "invalid_pose_dataset_source", str(error), node_id=node.node_id
+                        )
+                    )
             elif node.node_type == "vlm_detection":
                 self._validate_vlm_node(project_id, node.node_id, node.parameters, issues)
             elif node.node_type == "model_training":
                 self._validate_training_node(node.node_id, node.parameters, issues)
+            elif node.node_type == "qc_review_queue":
+                self._validate_qc_review_queue_node(node.node_id, node.parameters, issues)
+            elif node.node_type == PLUGIN_MEASUREMENT:
+                blocker = plugin_plan_issue(
+                    self.session, self.settings, project_id, node.parameters
+                )
+                if blocker:
+                    issues.append(
+                        self._issue(
+                            "error", "plugin_binding_unavailable", blocker, node_id=node.node_id
+                        )
+                    )
 
         edge_counts = Counter(edge.edge_id for edge in graph.edges)
         for edge_id, count in edge_counts.items():
@@ -514,6 +795,28 @@ class WorkflowGraphService:
                         )
                     )
 
+        self._validate_frozen_pose_bindings(nodes, incoming, frozen, issues)
+
+        # Prediction proposals are deliberately excluded from immutable
+        # dataset-version QC context. Flag confidence-gated version queues at
+        # planning time instead of letting a saved graph yield a false empty
+        # completed review queue. Live project-only filtering remains valid.
+        for node in graph.nodes:
+            if (
+                node.node_type == "qc_review_queue"
+                and node.parameters.get("review_below_confidence") is not None
+                and incoming.get((node.node_id, "dataset"))
+            ):
+                issues.append(
+                    self._issue(
+                        "error",
+                        "unsupported_frozen_qc_confidence_filter",
+                        "Frozen dataset versions do not snapshot pending predictions; "
+                        "remove the confidence filter or disconnect the dataset input",
+                        node_id=node.node_id,
+                    )
+                )
+
         for node in graph.nodes:
             accepted_purposes = _MODEL_PURPOSES_BY_NODE.get(node.node_type)
             if accepted_purposes is None:
@@ -524,18 +827,22 @@ class WorkflowGraphService:
             source_node = nodes.get(model_edges[0].source_node_id)
             if source_node is not None and source_node.node_type == "register_trained_model":
                 continue
-            if source_node is None or source_node.node_type != "registered_model_source":
+            if source_node is None or source_node.node_type not in {
+                "registered_model_source",
+                "reviewed_model_runtime",
+            }:
                 issues.append(
                     self._issue(
                         "error",
                         "model_source_required",
-                        "Model input must come from a registered-model source or training "
-                        "registration node",
+                        "Choose a registered model, a reviewed runtime or a training registration.",
                         node_id=node.node_id,
                     )
                 )
                 continue
-            model_id = str(source_node.parameters.get("model_id", ""))
+            model_id = reviewed_models.get(source_node.node_id) or str(
+                source_node.parameters.get("model_id", "")
+            )
             model = self.session.get(ModelRegistration, model_id) if model_id else None
             if (
                 model is not None
@@ -584,6 +891,32 @@ class WorkflowGraphService:
             referenced_dataset_version_ids=sorted(referenced_dataset_ids),
             referenced_video_ids=sorted(referenced_video_ids),
         )
+
+    def execution_validation_message(
+        self,
+        graph: WorkflowGraphRequest,
+        plan: WorkflowGraphPlanResponse,
+        *,
+        prefix: str,
+    ) -> str:
+        """Summarize the first planner error using only graph-local context."""
+        issue = next((issue for issue in plan.issues if issue.severity == "error"), None)
+        if issue is None:
+            return prefix
+
+        location = ""
+        if issue.node_id is not None:
+            node = next((node for node in graph.nodes if node.node_id == issue.node_id), None)
+            definition = self.registry.get(node.node_type) if node else None
+            location = (
+                f"{definition.display_name} ({issue.node_id})"
+                if definition
+                else f"Node {issue.node_id}"
+            )
+        elif issue.edge_id is not None:
+            location = f"Edge {issue.edge_id}"
+        detail = f"{location} — {issue.message}" if location else issue.message
+        return f"{prefix}. {detail}"
 
     def plan(
         self,

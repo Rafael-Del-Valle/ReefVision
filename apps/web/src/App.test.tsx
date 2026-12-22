@@ -274,11 +274,11 @@ const modelProviderPreflight = {
       current_python: "3.12.7",
       tested_platform: "Windows AMD64",
       current_platform: "Windows AMD64",
-      tested_cuda: "12.1",
-      current_cuda: "12.1",
+      tested_cuda: "12.6",
+      current_cuda: "12.6",
       automatic_downloads_disabled: true,
       explicit_checkpoint_required: true,
-      requirements_file: "requirements/providers-windows-cu121-py312.txt",
+      requirements_file: "requirements/providers-windows-cu126-py312.txt",
       packages: [
         {
           distribution_name: "ultralytics",
@@ -300,11 +300,11 @@ const modelProviderPreflight = {
       current_python: "3.12.7",
       tested_platform: "Windows AMD64",
       current_platform: "Windows AMD64",
-      tested_cuda: "12.1",
-      current_cuda: "12.1",
+      tested_cuda: "12.6",
+      current_cuda: "12.6",
       automatic_downloads_disabled: true,
       explicit_checkpoint_required: true,
-      requirements_file: "requirements/providers-windows-cu121-py312.txt",
+      requirements_file: "requirements/providers-windows-cu126-py312.txt",
       packages: [
         {
           distribution_name: "segment-anything",
@@ -443,7 +443,7 @@ const runtimeProviderStatuses = [
     runtime_id: "pytorch",
     display_name: "PyTorch",
     package_name: "torch",
-    package_version: "2.5.1+cu121",
+    package_version: "2.14.1+cu126",
     available: true,
     status: "ready",
     supports_cpu: true,
@@ -881,6 +881,23 @@ function mockApi({
     .spyOn(globalThis, "fetch")
     .mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url.endsWith("/overview"))
+        return jsonResponse({
+          image_status_counts: images.length
+            ? { unannotated: images.length }
+            : {},
+          dataset_versions: 0,
+          registered_models: 0,
+          videos: 0,
+          scientific_records: 0,
+          open_issues: 0,
+          active_image_models: [],
+          latest_round: null,
+          latest_round_status: null,
+          latest_round_samples: null,
+        });
+      if (url.includes("/compute/activity?"))
+        return jsonResponse({ items: [], total: 0, status_counts: {} });
       if (url.endsWith("/health")) {
         return jsonResponse({ status: "ok", version: "1.0.1" });
       }
@@ -988,6 +1005,15 @@ function mockApi({
       if (url.endsWith(`/projects/${project.id}`)) {
         return jsonResponse(project);
       }
+      if (
+        url.endsWith(`/projects/${project.id}/archive`) &&
+        init?.method === "POST"
+      ) {
+        return jsonResponse({
+          ...project,
+          archived_at: "2026-11-20T15:00:00Z",
+        });
+      }
       if (url.includes(`/projects/${project.id}/images`)) {
         return jsonResponse({
           items: images,
@@ -999,6 +1025,27 @@ function mockApi({
       }
       if (url.includes(`/projects/${project.id}/dataset-versions`)) {
         return jsonResponse(datasetVersions);
+      }
+      if (url.endsWith("/workflow-graphs/node-registry")) {
+        return jsonResponse([]);
+      }
+      if (
+        url.endsWith(`/projects/${project.id}/workflow-graphs`) &&
+        (!init?.method || init.method === "GET")
+      ) {
+        return jsonResponse([]);
+      }
+      if (
+        url.endsWith(`/projects/${project.id}/workflow-runs`) &&
+        (!init?.method || init.method === "GET")
+      ) {
+        return jsonResponse([]);
+      }
+      if (
+        url.endsWith(`/projects/${project.id}/spatial/assets`) &&
+        (!init?.method || init.method === "GET")
+      ) {
+        return jsonResponse([]);
       }
       if (
         url.endsWith(`/projects/${project.id}/exchange-packages`) &&
@@ -1074,6 +1121,9 @@ function mockApi({
       if (url.includes(`/projects/${project.id}/quality-control-runs`)) {
         return jsonResponse(qcRuns);
       }
+      if (url.includes(`/projects/${project.id}/scientific-records`)) {
+        return jsonResponse({ items: [], total: 0 });
+      }
       if (url.includes(`/projects/${project.id}/review-queues`)) {
         return jsonResponse(reviewQueues);
       }
@@ -1082,6 +1132,9 @@ function mockApi({
       }
       if (url.endsWith(`/images/${image.id}/annotations`)) {
         return jsonResponse(session);
+      }
+      if (url.endsWith("/advanced-providers/manifests")) {
+        return jsonResponse([]);
       }
       throw new Error(`Unhandled request: ${init?.method ?? "GET"} ${url}`);
     });
@@ -1094,7 +1147,7 @@ afterEach(() => {
 });
 
 beforeEach(() => {
-  window.localStorage.setItem("reefvision.onboarding.dismissed.1.0.3", "true");
+  window.localStorage.setItem("reefvision.onboarding.dismissed.2.0.6", "true");
 });
 
 function renderApp() {
@@ -1109,6 +1162,173 @@ function renderApp() {
 }
 
 describe("App", () => {
+  it("recovers saved projects after the library request fails", async () => {
+    const fetchMock = mockApi({ projects: [project] });
+    const original = fetchMock.getMockImplementation()!;
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    let first = true;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (first && String(input).endsWith("/project-summaries")) {
+        first = false;
+        return pending;
+      }
+      return original(input, init);
+    });
+
+    renderApp();
+    expect(await screen.findByText("Loading projects…")).toBeVisible();
+    expect(screen.queryByText("No projects yet")).not.toBeInTheDocument();
+    finish(jsonResponse({ detail: "Library unavailable" }, 503));
+    const alert = await screen.findByRole("alert");
+    expect(
+      within(alert).getByText("Could not load the project library"),
+    ).toBeVisible();
+    expect(screen.queryByText("No projects yet")).not.toBeInTheDocument();
+    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByRole("button", { name: /Open CPT Coral Study/ }),
+    ).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("applies an improvement handoff when the acquisition workspace is already open", async () => {
+    const fetchMock = mockApi({ projects: [project] });
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/projects/${project.id}`)) {
+        return Response.json({
+          ...project,
+          study_preferences: {
+            task: "detect",
+            intent: "improve",
+            model_id: "seed",
+          },
+        });
+      }
+      if (url.includes("/study-progress?")) {
+        return Response.json({
+          media_count: 3,
+          label_count: 1,
+          reviewed_count: 3,
+          reviewed_groups: 3,
+          positive_count: 3,
+          qc_status: "succeeded",
+          findings: 0,
+          model_id: "seed",
+          incumbent_id: "seed",
+          dataset_id: "parent",
+          split_counts: { train: 1, val: 1, test: 1 },
+        });
+      }
+      if (url.endsWith("/active-learning-rounds")) return Response.json([]);
+      return original(input, init);
+    });
+    renderApp();
+    await userEvent.click(
+      await screen.findByRole("button", { name: /CPT Coral Study/ }),
+    );
+    await userEvent.click(screen.getByRole("tab", { name: "Models" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Active learning" }));
+    expect(await screen.findByLabelText("Acquisition workflow")).toHaveValue(
+      "",
+    );
+    const guide = within(screen.getByRole("region", { name: "Guided study" }));
+    await userEvent.click(
+      await guide.findByRole("button", { name: "Open active learning" }),
+    );
+    expect(await screen.findByLabelText("Acquisition workflow")).toHaveValue(
+      "detect",
+    );
+  });
+  it("keeps direct training independent from a guided study and shows one next action", async () => {
+    const fetchMock = mockApi({ projects: [project], savedTrainingDrafts: [] });
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/projects/${project.id}`)) {
+        return Response.json({
+          ...project,
+          study_preferences: { task: "detect", intent: "train" },
+        });
+      }
+      if (url.includes("/study-progress?")) {
+        return Response.json({
+          media_count: 3,
+          label_count: 1,
+          reviewed_count: 3,
+          reviewed_groups: 3,
+          positive_count: 3,
+          qc_status: "succeeded",
+          findings: 0,
+          dataset_id: "frozen",
+          dataset_name: "Frozen study",
+          split_counts: { train: 1, val: 1, test: 1 },
+        });
+      }
+      return original(input, init);
+    });
+    renderApp();
+    await userEvent.click(
+      await screen.findByRole("button", { name: /CPT Coral Study/ }),
+    );
+    const guide = within(
+      await screen.findByRole("region", { name: "Guided study" }),
+    );
+    await userEvent.click(guide.getByText("Study checklist"));
+    expect(
+      guide.getAllByRole("button", { name: "Configure training" }),
+    ).toHaveLength(1);
+    await userEvent.click(
+      guide.getByRole("button", { name: "Configure training" }),
+    );
+    expect(
+      await screen.findByRole("heading", {
+        name: "Train a model from scratch",
+      }),
+    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "Media" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Models" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Training" }));
+    expect(
+      await screen.findByRole("button", { name: "Plan a training draft" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New draft" })).toBeEnabled();
+  });
+  it("archives a project only after the researcher approves the named project", async () => {
+    const fetchMock = mockApi({ projects: [project] });
+    renderApp();
+    await userEvent.click(
+      await screen.findByRole("button", { name: /CPT Coral Study/ }),
+    );
+    await userEvent.click(await screen.findByText("Project options"));
+    const trigger = screen.getByRole("button", { name: "Archive project" });
+    const requests = () =>
+      fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          String(url).endsWith(`/projects/${project.id}/archive`) &&
+          init?.method === "POST",
+      );
+    await userEvent.click(trigger);
+    const first = await screen.findByRole("alertdialog", {
+      name: "Archive project?",
+    });
+    expect(within(first).getByText(/CPT Coral Study/)).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    expect(requests()).toHaveLength(0);
+    expect(trigger).toHaveFocus();
+    await userEvent.click(trigger);
+    await userEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", {
+        name: "Archive project",
+      }),
+    );
+    await waitFor(() => expect(requests()).toHaveLength(1));
+  });
+
   it("shows API status and an empty project dashboard", async () => {
     mockApi({ projects: [] });
     renderApp();
@@ -1125,6 +1345,7 @@ describe("App", () => {
   it("opens the shared keyboard shortcut reference and restores focus", async () => {
     mockApi({ projects: [] });
     renderApp();
+    await userEvent.click(screen.getByText("Tools & help"));
     const trigger = await screen.findByRole("button", {
       name: "Keyboard shortcuts",
     });
@@ -1182,6 +1403,7 @@ describe("App", () => {
       ),
     );
 
+    await userEvent.click(screen.getByText("Diagnostics, commands and logs"));
     await userEvent.click(
       await screen.findByRole("button", {
         name: "Install or Repair Command-Line Shortcuts",
@@ -1196,14 +1418,18 @@ describe("App", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows the onboarding modal on first run and lets the user dismiss it", async () => {
+  it("offers optional first-launch help and lets the user dismiss it", async () => {
     window.localStorage.clear();
     mockApi({ projects: [] });
     renderApp();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Quick start guide" }),
+    );
 
     expect(
       await screen.findByRole("heading", {
-        name: /Welcome to ReefVision 1.0.3/,
+        name: /Welcome to ReefVision/,
       }),
     ).toBeInTheDocument();
 
@@ -1213,9 +1439,86 @@ describe("App", () => {
 
     await waitFor(() =>
       expect(
-        screen.queryByRole("heading", { name: /Welcome to ReefVision 1.0.3/ }),
+        screen.queryByRole("heading", { name: /Welcome to ReefVision/ }),
       ).not.toBeInTheDocument(),
     );
+  });
+
+  it("hands keyboard focus to the create form without creating a project", async () => {
+    window.localStorage.clear();
+    mockApi({ projects: [] });
+    renderApp();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Quick start guide" }),
+    );
+    const welcome = await screen.findByRole("dialog", {
+      name: /Welcome to ReefVision/,
+    });
+    const close = within(welcome).getByRole("button", { name: "Close" });
+    expect(close).toHaveFocus();
+    screen.getByRole("button", { name: "New project" }).focus();
+    expect(close).toHaveFocus();
+    await userEvent.tab({ shift: true });
+    expect(
+      within(welcome).getByRole("button", { name: "Don't show on startup" }),
+    ).toHaveFocus();
+    await userEvent.tab();
+    expect(close).toHaveFocus();
+
+    const create = within(welcome).getByRole("button", {
+      name: "Create a project",
+    });
+    create.focus();
+    await userEvent.keyboard("{Enter}");
+    const form = await screen.findByRole("dialog", { name: "Create project" });
+    expect(
+      within(form).getByRole("textbox", { name: "Project name" }),
+    ).toHaveFocus();
+    expect(window.fetch).not.toHaveBeenCalledWith(
+      expect.stringMatching(/\/projects$/),
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("waits for project summaries before focusing an existing project", async () => {
+    window.localStorage.clear();
+    mockApi({ projects: [project] });
+    const fetchMock = vi.mocked(window.fetch);
+    const original = fetchMock.getMockImplementation()!;
+    let finishLoading!: () => void;
+    const loading = new Promise<void>((resolve) => {
+      finishLoading = resolve;
+    });
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/project-summaries")) await loading;
+      return original(input, init);
+    });
+    renderApp();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Quick start guide" }),
+    );
+    const choose = await screen.findByRole("button", {
+      name: "Choose an existing project",
+    });
+    choose.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(
+      screen.getByRole("button", { name: "New project" }),
+    ).not.toHaveFocus();
+    finishLoading();
+    const existing = await screen.findByRole("button", {
+      name: `Open ${project.name}`,
+    });
+    await waitFor(() => expect(existing).toHaveFocus());
+    expect(
+      screen.queryByRole("tab", { name: "Classes" }),
+    ).not.toBeInTheDocument();
+    await userEvent.keyboard("{Enter}");
+    expect(
+      await screen.findByRole("tab", { name: "Overview" }),
+    ).toBeInTheDocument();
   });
 
   it("opens a project and displays its stable classes", async () => {
@@ -1225,13 +1528,88 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
+    await userEvent.click(screen.getByRole("tab", { name: "Annotation" }));
     await userEvent.click(screen.getByRole("tab", { name: "Classes" }));
 
     expect(
-      screen.getByRole("heading", { name: "CPT Coral Study" }),
+      screen.getByRole("combobox", { name: "Current project" }),
     ).toBeInTheDocument();
     expect(screen.getByDisplayValue("Muricea Closed")).toBeInTheDocument();
     expect(screen.getByText("Muricea pendula | Closed")).toBeInTheDocument();
+  });
+
+  it("finds provider manifests through project Models navigation", async () => {
+    mockApi({ projects: [project] });
+    renderApp();
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: /CPT Coral Study/ }),
+    );
+    await userEvent.click(screen.getByRole("tab", { name: "Models" }));
+    await userEvent.click(
+      screen.getByRole("tab", { name: "Plugins and providers" }),
+    );
+
+    expect(
+      screen.getByRole("tab", { name: "Plugins and providers" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      await screen.findAllByRole("heading", { name: "Providers" }),
+    ).not.toHaveLength(0);
+    expect(
+      screen.getByText(
+        /Local JSON manifests are inspected without loading provider code/i,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("pauses the GPU queue through project Models and reopens the saved limit", async () => {
+    const fetchMock = mockApi({ projects: [project] });
+    const original = fetchMock.getMockImplementation()!;
+    let gpuSlots = 1;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/compute/resources")) {
+        if (init?.method === "PUT")
+          gpuSlots = JSON.parse(String(init.body)).gpu_slots;
+        return Response.json({
+          cpu_slots: 1,
+          gpu_slots: gpuSlots,
+          cpu_in_use: 0,
+          gpu_in_use: 0,
+        });
+      }
+      if (url.includes("/compute/jobs?"))
+        return Response.json({ items: [], total: 0 });
+      return original(input, init);
+    });
+    renderApp();
+    await userEvent.click(
+      await screen.findByRole("button", { name: /CPT Coral Study/ }),
+    );
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    await userEvent.click(
+      screen.getByRole("tab", { name: "Jobs and resources" }),
+    );
+    await userEvent.selectOptions(
+      await screen.findByLabelText("GPU slots"),
+      "0",
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Save resource limits" }),
+    );
+    await screen.findByText("Resource limits saved.");
+    await userEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    await userEvent.click(
+      screen.getByRole("tab", { name: "Jobs and resources" }),
+    );
+    expect(await screen.findByLabelText("GPU slots")).toHaveValue("0");
+    expect(
+      within(
+        screen.getByRole("region", { name: "Jobs and resources" }),
+      ).getByText("No jobs in this project."),
+    ).toBeInTheDocument();
   });
 
   it("opens the managed image gallery for a project", async () => {
@@ -1241,6 +1619,7 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
+    await userEvent.click(screen.getByRole("tab", { name: "Media" }));
 
     expect(
       await screen.findByRole("heading", { name: "Project gallery" }),
@@ -1257,6 +1636,7 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
+    await userEvent.click(screen.getByRole("tab", { name: "Media" }));
     await userEvent.click(
       screen.getByRole("tab", { name: "Dataset versions" }),
     );
@@ -1276,6 +1656,7 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
+    await userEvent.click(screen.getByRole("tab", { name: "Media" }));
     await userEvent.click(
       screen.getByRole("tab", { name: "Interoperability" }),
     );
@@ -1289,6 +1670,60 @@ describe("App", () => {
     expect(screen.getByText("Create exchange package")).toBeInTheDocument();
     expect(
       screen.getByText("Inspect or import exchange package"),
+    ).toBeInTheDocument();
+  });
+
+  it("finds project-owned 3D originals through the contextual workflow workspace", async () => {
+    mockApi({ projects: [project] });
+    renderApp();
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: /CPT Coral Study/ }),
+    );
+    await userEvent.click(screen.getByRole("tab", { name: "Workflows" }));
+    await userEvent.click(
+      screen.getByRole("tab", { name: "Workflow builder" }),
+    );
+
+    expect(
+      screen.getByRole("tab", { name: "Workflow builder" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await vi.dynamicImportSettled();
+    await userEvent.click(
+      await screen.findByText("Spatial assets, meshes and point clouds"),
+    );
+    expect(
+      await screen.findByRole("heading", {
+        name: "Project-owned 3D originals",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Import 3D original")).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /3D/i })).not.toBeInTheDocument();
+  });
+
+  it("opens Environmental Context with project scientific records", async () => {
+    mockApi({ projects: [project] });
+    renderApp();
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: /CPT Coral Study/ }),
+    );
+    await userEvent.click(screen.getByRole("tab", { name: "Analysis" }));
+    await userEvent.click(
+      screen.getByRole("tab", { name: "Environmental Context" }),
+    );
+
+    expect(
+      screen.getByRole("tab", { name: "Environmental Context" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      await screen.findByRole("heading", {
+        name: "Environmental Context",
+        level: 2,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("No scientific records yet"),
     ).toBeInTheDocument();
   });
 
@@ -1332,7 +1767,7 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
-    await userEvent.click(screen.getByRole("tab", { name: /Models & AI/ }));
+    await userEvent.click(screen.getByRole("tab", { name: "Models" }));
     await userEvent.click(screen.getByRole("tab", { name: "Training" }));
 
     expect(screen.getByRole("tab", { name: "Training" })).toHaveAttribute(
@@ -1342,7 +1777,9 @@ describe("App", () => {
     expect(
       await screen.findByText("Pinned-provider workflow"),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText("Active draft")).toHaveValue("draft-1");
+    await waitFor(() =>
+      expect(screen.getByLabelText("Active draft")).toHaveValue("draft-1"),
+    );
     expect(await screen.findByText("Start training")).toBeInTheDocument();
   });
 
@@ -1367,7 +1804,7 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
-    await userEvent.click(screen.getByRole("tab", { name: "Models & AI" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Models" }));
     await userEvent.click(screen.getByRole("tab", { name: "Training" }));
 
     const startButton = await screen.findByRole("button", {
@@ -1384,9 +1821,12 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
-    await userEvent.click(screen.getByRole("tab", { name: /Models & AI/ }));
+    await userEvent.click(screen.getByRole("tab", { name: "Models" }));
     await userEvent.click(screen.getByRole("tab", { name: "Model Hub" }));
 
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Advanced" }),
+    );
     expect(
       await screen.findByRole("heading", {
         name: "Pinned Ultralytics registry",
@@ -1416,7 +1856,7 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
-    await userEvent.click(screen.getByRole("tab", { name: /Review/ }));
+    await userEvent.click(screen.getByRole("tab", { name: "Annotation" }));
     await userEvent.click(screen.getByRole("tab", { name: "Quality control" }));
 
     expect(
@@ -1432,7 +1872,7 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
-    await userEvent.click(screen.getByRole("tab", { name: /Review/ }));
+    await userEvent.click(screen.getByRole("tab", { name: "Annotation" }));
     await userEvent.click(screen.getByRole("tab", { name: "Review queue" }));
 
     expect(
@@ -1469,6 +1909,7 @@ describe("App", () => {
             name: "CPT Coral Study",
             description: "Octocoral polyp annotations",
             template: "blank",
+            study_preferences: { task: "detect", intent: "train" },
           }),
         }),
       ),
@@ -1482,6 +1923,7 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
+    await userEvent.click(screen.getByRole("tab", { name: "Media" }));
     await userEvent.click(
       await screen.findByRole("button", { name: "Annotate" }),
     );
@@ -1504,11 +1946,11 @@ describe("App", () => {
     await userEvent.click(
       await screen.findByRole("button", { name: /CPT Coral Study/ }),
     );
-    const dataGroup = screen.getByRole("tab", { name: "Data & annotation" });
+    const dataGroup = screen.getByRole("tab", { name: "Annotation" });
     dataGroup.focus();
     await userEvent.keyboard("{ArrowRight}");
 
-    expect(screen.getByRole("tab", { name: "Models & AI" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "Models" })).toHaveAttribute(
       "aria-selected",
       "true",
     );

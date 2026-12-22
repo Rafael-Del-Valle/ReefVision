@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from reefvision.config import Settings
@@ -15,6 +15,8 @@ from reefvision.db.models import (
     WorkflowNodeRun,
     WorkflowRun,
 )
+from reefvision.domain.errors import WorkflowExecutionCancelled
+from reefvision.repositories.jobs import JobRepository
 from reefvision.schemas.workflow_graphs import WorkflowGraphRequest, WorkflowPlanInputBinding
 from reefvision.services.workflow_execution import WorkflowExecutionService
 from reefvision.services.workflow_graphs import WorkflowGraphService
@@ -24,6 +26,7 @@ from reefvision.services.workflow_provenance import (
     verify_workflow_artifact,
 )
 from reefvision.services.workflow_review import WorkflowReviewRequired
+from reefvision.services.workflow_schedule_graphs import verify_scheduled_run
 from reefvision.storage.datasets import canonical_json_sha256
 
 
@@ -40,22 +43,38 @@ def _set_terminal(
     error: str | None = None,
 ) -> None:
     with factory() as session:
+        completed_at = _now()
         job = session.get(Job, job_id)
         run = session.get(WorkflowRun, run_id)
         if job is not None:
             job.status = status
             job.error_message = error
-            job.completed_at = _now()
+            job.completed_at = completed_at
             result = dict(job.result_json or {})
             result["stage"] = status
             job.result_json = result
         if run is not None:
             run.status = status
             run.error_message = error
-            run.completed_at = _now()
+            run.completed_at = completed_at
             result = dict(run.result_json or {})
             result["stage"] = status
             run.result_json = result
+        if status == "cancelled":
+            session.execute(
+                update(WorkflowNodeRun)
+                .where(
+                    WorkflowNodeRun.workflow_run_id == run_id,
+                    WorkflowNodeRun.status.in_(
+                        ("pending", "running", "waiting_for_review", "review_approved")
+                    ),
+                )
+                .values(
+                    status="cancelled",
+                    completed_at=completed_at,
+                    error_message=error or "Workflow run was cancelled",
+                )
+            )
         session.commit()
 
 
@@ -127,24 +146,6 @@ def _cancel_requested(factory: sessionmaker[Session], job_id: str) -> bool:
     with factory() as session:
         job = session.get(Job, job_id)
         return job is None or job.status == "cancel_requested"
-
-
-def _cancel_remaining_nodes(factory: sessionmaker[Session], run_id: str) -> None:
-    with factory() as session:
-        nodes = list(
-            session.scalars(
-                select(WorkflowNodeRun).where(
-                    WorkflowNodeRun.workflow_run_id == run_id,
-                    WorkflowNodeRun.status.in_(("pending", "running", "waiting_for_review")),
-                )
-            )
-        )
-        now = _now()
-        for node in nodes:
-            node.status = "cancelled"
-            node.completed_at = now
-            node.error_message = "Workflow run was cancelled"
-        session.commit()
 
 
 def _input_artifacts(
@@ -232,10 +233,13 @@ def process_workflow_run_job(
             run.completed_at = job.completed_at
             session.commit()
             return False
-        plan = WorkflowGraphService(session).plan(run.project_id, graph)
+        graphs = WorkflowGraphService(session, settings)
+        plan = graphs.plan(run.project_id, graph)
         if not plan.valid:
             job.status = "failed"
-            job.error_message = "Workflow graph no longer validates"
+            job.error_message = graphs.execution_validation_message(
+                graph, plan, prefix="Workflow graph no longer validates"
+            )
             job.completed_at = _now()
             run.status = "failed"
             run.error_message = job.error_message
@@ -243,10 +247,19 @@ def process_workflow_run_job(
             session.commit()
             return False
         now = _now()
-        job.status = "running"
-        job.started_at = job.started_at or now
-        job.error_message = None
-        job.result_json = {"stage": "running", "workflow_run_id": run.id}
+        # A scheduler/worker restart or competing processor must not execute this run twice.
+        claimed = session.execute(
+            update(Job)
+            .where(Job.id == job.id, Job.status == "queued")
+            .values(
+                status="running",
+                started_at=job.started_at or now,
+                error_message=None,
+                result_json={"stage": "running", "workflow_run_id": run.id},
+            )
+        )
+        if getattr(claimed, "rowcount", 0) != 1:
+            return False
         run.status = "running"
         run.started_at = run.started_at or now
         run.error_message = None
@@ -268,9 +281,10 @@ def process_workflow_run_job(
 
     completed_nodes = 0
     try:
+        with factory() as session:
+            verify_scheduled_run(session, settings, run, plan)
         for step in plan.steps:
             if _cancel_requested(factory, job_id):
-                _cancel_remaining_nodes(factory, run_id)
                 _set_terminal(
                     factory,
                     job_id,
@@ -410,10 +424,9 @@ def process_workflow_run_job(
                 WorkflowRun,
                 run_id,
             )
-            job = session.get(
-                Job,
-                job_id,
-            )
+            job = JobRepository(session).get_for_update(job_id)
+            if job is not None and job.status in {"cancel_requested", "cancelled"}:
+                raise WorkflowExecutionCancelled("Workflow was cancelled before completion")
             now = _now()
 
             if run is None:
@@ -472,6 +485,9 @@ def process_workflow_run_job(
             review=exc,
         )
         return True
+    except WorkflowExecutionCancelled as exc:
+        _set_terminal(factory, job_id, run_id, status="cancelled", error=str(exc))
+        return False
     except Exception as exc:
         with factory() as session:
             failed_node = session.scalar(

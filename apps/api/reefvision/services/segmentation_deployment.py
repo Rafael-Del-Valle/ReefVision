@@ -83,6 +83,7 @@ class SegmentationDeploymentService:
         if (
             record.status != "completed"
             or request.get("task") != "segment"
+            or request.get("external_incumbent_diagnostic")
             or result.get("promotion_eligible") is not True
             or result.get("blockers")
             or not isinstance(result.get("candidate_metrics"), dict)

@@ -11,6 +11,7 @@ class SegmentationEvaluationQueueRequest(BaseModel):
     dataset_version_id: str = Field(min_length=1)
     candidate_model_id: str = Field(min_length=1)
     incumbent_model_id: str | None = None
+    external_incumbent_diagnostic: bool = False
     split: Literal["validation", "test"] = "validation"
     minimum_images: int = Field(default=2, ge=2)
     minimum_masks: int = Field(default=2, ge=2)

@@ -1,6 +1,18 @@
-import { useEffect, useState, type ReactNode } from "react";
+import {
+  Suspense,
+  useEffect,
+  useId,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 
 import type { Project } from "../../api/client";
+import {
+  ContextualPanelLayoutProvider,
+  useContextualPanelLayout,
+} from "./ContextualPanelLayout";
+import { ContextualPanelManager } from "./ContextualPanelManager";
 import {
   closeDetachedPanelWindow,
   detachedPanelChannelName,
@@ -12,8 +24,10 @@ import {
   workspacePreset,
   type WorkspacePresetId,
 } from "./workspacePresets";
+import type { WorkspaceInspectorView } from "./workspaceInspector";
 
 interface WorkbenchLayoutPreferences {
+  inspectorWidth: number;
   navigationCollapsed: boolean;
   inspectorCollapsed: boolean;
   inspectorDetached: boolean;
@@ -30,12 +44,17 @@ function readLayoutPreferences(projectId: string): WorkbenchLayoutPreferences {
     ) as Partial<WorkbenchLayoutPreferences>;
 
     return {
+      inspectorWidth: Math.max(
+        240,
+        Math.min(520, Number(parsed.inspectorWidth) || 288),
+      ),
       navigationCollapsed: parsed.navigationCollapsed === true,
       inspectorCollapsed: parsed.inspectorCollapsed === true,
       inspectorDetached: parsed.inspectorDetached === true,
     };
   } catch {
     return {
+      inspectorWidth: 288,
       navigationCollapsed: false,
       inspectorCollapsed: false,
       inspectorDetached: false,
@@ -47,43 +66,72 @@ function persistLayoutPreferences(
   projectId: string,
   layout: WorkbenchLayoutPreferences,
 ): void {
-  window.localStorage.setItem(
-    layoutStorageKey(projectId),
-    JSON.stringify(layout),
-  );
+  try {
+    window.localStorage.setItem(
+      layoutStorageKey(projectId),
+      JSON.stringify(layout),
+    );
+  } catch {
+    // A session can still change its presentation when storage is unavailable.
+  }
 }
 
-export function ProjectWorkbenchShell({
-  project,
-  navigation,
-  contextTitle,
-  contextDescription,
-  activePreset,
-  onPresetChange,
-  onHome,
-  onSystem,
-  onArchive,
-  children,
-  inspector,
-}: {
+interface WorkbenchProps {
   project: Project;
   navigation: ReactNode;
+  contextNavigation?: ReactNode;
+  workspaceLabel?: string;
+  fullWidth?: boolean;
+  inferenceRequest?: { project: string };
   contextTitle: string;
   contextDescription: string;
   activePreset: WorkspacePresetId;
+  activeInspectorView?: WorkspaceInspectorView;
   onPresetChange: (presetId: WorkspacePresetId) => void;
   onHome: () => void;
   onSystem: () => void;
   onArchive: () => void;
   children: ReactNode;
   inspector?: ReactNode;
-}) {
+}
+
+export function ProjectWorkbenchShell(props: WorkbenchProps) {
+  if (!props.activeInspectorView) return <Workbench {...props} />;
+  return (
+    <ContextualPanelLayoutProvider
+      key={props.project.id}
+      projectId={props.project.id}
+      view={props.activeInspectorView}
+      preset={props.activePreset}
+    >
+      <Workbench {...props} />
+    </ContextualPanelLayoutProvider>
+  );
+}
+
+function Workbench({
+  project,
+  navigation,
+  contextNavigation,
+  workspaceLabel,
+  fullWidth = false,
+  inferenceRequest,
+  contextTitle,
+  activePreset,
+  onPresetChange,
+  onHome,
+  onArchive,
+  children,
+  inspector,
+}: WorkbenchProps) {
   const [layout, setLayout] = useState<WorkbenchLayoutPreferences>(() =>
     readLayoutPreferences(project.id),
   );
 
   const [panelBusy, setPanelBusy] = useState(false);
   const [panelError, setPanelError] = useState<string | null>(null);
+  const panelManagerId = useId();
+  const panelLayout = useContextualPanelLayout();
 
   function patchLayout(patch: Partial<WorkbenchLayoutPreferences>): void {
     setLayout((current) => {
@@ -167,6 +215,13 @@ export function ProjectWorkbenchShell({
     };
   }, [project.id]);
 
+  useEffect(() => {
+    if (!inferenceRequest || inferenceRequest.project !== project.id) return;
+    patchLayout({ inspectorCollapsed: false });
+    if (panelLayout?.hidden.includes("image-inference"))
+      panelLayout.setVisible("image-inference", true);
+  }, [inferenceRequest, project.id]);
+
   async function detachInspector(): Promise<void> {
     if (!inspector || panelBusy) {
       return;
@@ -224,14 +279,46 @@ export function ProjectWorkbenchShell({
     }
   }
 
+  async function resetLayout(): Promise<void> {
+    if (!panelLayout || panelBusy) return;
+    setPanelError(null);
+    if (layout.inspectorDetached) {
+      setPanelBusy(true);
+      try {
+        await closeDetachedPanelWindow(project.id, "inspector");
+      } catch (error) {
+        setPanelError(
+          error instanceof Error
+            ? error.message
+            : "The detached inspector could not be docked.",
+        );
+        return;
+      } finally {
+        setPanelBusy(false);
+      }
+    }
+    patchLayout({
+      inspectorWidth: 288,
+      navigationCollapsed: false,
+      inspectorCollapsed: false,
+      inspectorDetached: false,
+    });
+    panelLayout.reset();
+  }
+
   const preset = workspacePreset(activePreset);
 
   return (
     <section
+      style={
+        {
+          "--rv-inspector-width": layout.inspectorWidth + "px",
+        } as CSSProperties
+      }
       className={[
         "rv-project-workbench",
         layout.navigationCollapsed ? "navigation-collapsed" : "",
-        layout.inspectorCollapsed ? "inspector-collapsed" : "",
+        layout.inspectorCollapsed || fullWidth ? "inspector-collapsed" : "",
         layout.inspectorDetached ? "inspector-detached" : "",
         activePreset === "review" ? "review-mode" : "",
       ]
@@ -249,6 +336,7 @@ export function ProjectWorkbenchShell({
               className="rv-home-button"
               onClick={onHome}
               aria-label="Back to ReefVision home"
+              title="Back to ReefVision home"
             >
               <span aria-hidden="true">RV</span>
             </button>
@@ -266,48 +354,34 @@ export function ProjectWorkbenchShell({
             >
               ☰
             </button>
+            {navigation}
           </div>
         ) : (
           <>
-            <div className="rv-workbench-project">
-              <button
-                type="button"
-                className="rv-home-button"
-                onClick={onHome}
-                aria-label="Back to ReefVision home"
-              >
-                <span aria-hidden="true">RV</span>
-              </button>
-
-              <div>
-                <p className="eyebrow">Open project</p>
-                <h2 title={project.name}>{project.name}</h2>
-                <p>{project.description || "No project description."}</p>
-              </div>
-            </div>
-
-            <div className="rv-preset-picker">
-              <label>
-                Workspace preset
-                <select
-                  value={activePreset}
-                  onChange={(event) =>
-                    onPresetChange(event.target.value as WorkspacePresetId)
-                  }
-                >
-                  {WORKSPACE_PRESETS.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <small>{preset.description}</small>
-            </div>
-
+            <span className="rv-rail-label">Workspaces</span>
             {navigation}
+            <details className="rv-rail-preferences">
+              <summary>Workspace preset</summary>
+              <div className="rv-preset-picker">
+                <label>
+                  Workspace preset
+                  <select
+                    value={activePreset}
+                    onChange={(event) =>
+                      onPresetChange(event.target.value as WorkspacePresetId)
+                    }
+                  >
+                    {WORKSPACE_PRESETS.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
+                <small>{preset.description}</small>
+              </div>
+            </details>
             <div className="rv-workbench-rail-footer">
               <button
                 type="button"
@@ -319,10 +393,6 @@ export function ProjectWorkbenchShell({
                 }
               >
                 Collapse navigation
-              </button>
-
-              <button type="button" className="secondary" onClick={onSystem}>
-                System status
               </button>
 
               <details>
@@ -343,77 +413,86 @@ export function ProjectWorkbenchShell({
       </aside>
 
       <section className="rv-workbench-main">
-        <header className="rv-workbench-toolbar">
-          <div>
-            <p className="eyebrow">
-              {activePreset === "review"
-                ? "Scientist review mode"
-                : `${preset.label} workspace`}
-            </p>
+        {!fullWidth && (
+          <header className="rv-workbench-toolbar">
+            <div>
+              <p className="eyebrow">{workspaceLabel ?? preset.label}</p>
+              <h3>{contextTitle}</h3>
+            </div>
 
-            <h3>{contextTitle}</h3>
-            <p>{contextDescription}</p>
-          </div>
+            <div
+              className="rv-workbench-toolbar-meta"
+              aria-label="Workspace context"
+            >
+              {panelLayout && !fullWidth && (
+                <button
+                  type="button"
+                  className="secondary"
+                  aria-expanded={panelLayout.managerOpen}
+                  aria-controls={panelManagerId}
+                  onClick={() =>
+                    panelLayout.setManagerOpen(!panelLayout.managerOpen)
+                  }
+                >
+                  Panels
+                </button>
+              )}
+              {inspector && !fullWidth && (
+                <div
+                  className="rv-panel-layout-actions"
+                  aria-label="Inspector layout controls"
+                >
+                  {!layout.inspectorDetached && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      aria-expanded={!layout.inspectorCollapsed}
+                      aria-controls="reefvision-workspace-inspector"
+                      onClick={() =>
+                        patchLayout({
+                          inspectorCollapsed: !layout.inspectorCollapsed,
+                        })
+                      }
+                    >
+                      {layout.inspectorCollapsed
+                        ? "Show inspector"
+                        : "Hide inspector"}
+                    </button>
+                  )}
 
-          <div
-            className="rv-workbench-toolbar-meta"
-            aria-label="Workspace context"
-          >
-            <span>{preset.shortLabel}</span>
-            <span>Local project</span>
+                  {layout.inspectorDetached ? (
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={panelBusy}
+                      onClick={() => void dockInspector()}
+                    >
+                      {panelBusy ? "Docking…" : "Dock inspector"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={panelBusy}
+                      onClick={() => void detachInspector()}
+                    >
+                      {panelBusy ? "Detaching…" : "Detach inspector"}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </header>
+        )}
 
-            <span>
-              {activePreset === "review"
-                ? "Human verification boundary"
-                : "Scientist review enabled"}
-            </span>
-
-            {inspector && (
-              <div
-                className="rv-panel-layout-actions"
-                aria-label="Inspector layout controls"
-              >
-                {!layout.inspectorDetached && (
-                  <button
-                    type="button"
-                    className="secondary"
-                    aria-expanded={!layout.inspectorCollapsed}
-                    aria-controls="reefvision-workspace-inspector"
-                    onClick={() =>
-                      patchLayout({
-                        inspectorCollapsed: !layout.inspectorCollapsed,
-                      })
-                    }
-                  >
-                    {layout.inspectorCollapsed
-                      ? "Show inspector"
-                      : "Hide inspector"}
-                  </button>
-                )}
-
-                {layout.inspectorDetached ? (
-                  <button
-                    type="button"
-                    className="secondary"
-                    disabled={panelBusy}
-                    onClick={() => void dockInspector()}
-                  >
-                    {panelBusy ? "Docking…" : "Dock inspector"}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="secondary"
-                    disabled={panelBusy}
-                    onClick={() => void detachInspector()}
-                  >
-                    {panelBusy ? "Detaching…" : "Detach inspector"}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        </header>
+        {contextNavigation}
+        {panelLayout?.managerOpen && !fullWidth && (
+          <ContextualPanelManager
+            id={panelManagerId}
+            onReset={() => void resetLayout()}
+            resetPending={panelBusy}
+          />
+        )}
 
         {panelError && (
           <div className="rv-panel-layout-error" role="alert">
@@ -453,60 +532,79 @@ export function ProjectWorkbenchShell({
           </div>
         )}
 
-        <div className="rv-workbench-stage">{children}</div>
+        <div className="rv-workbench-stage">
+          <Suspense fallback={<p role="status">Opening {contextTitle}…</p>}>
+            {children}
+          </Suspense>
+        </div>
       </section>
 
-      {!layout.inspectorCollapsed && !layout.inspectorDetached && (
-        <aside
-          id="reefvision-workspace-inspector"
-          className="rv-workbench-inspector"
-          aria-label="Workspace inspector"
-        >
-          <div className="rv-inspector-heading">
-            <p className="eyebrow">Inspector</p>
-            <h3>{contextTitle}</h3>
-            <p>{contextDescription}</p>
-          </div>
-
-          {inspector ?? (
-            <div className="rv-inspector-card">
-              <strong>Project context</strong>
-
-              <dl>
-                <div>
-                  <dt>Active classes</dt>
-                  <dd>
-                    {
-                      project.label_classes.filter((item) => item.is_active)
-                        .length
-                    }
-                  </dd>
-                </div>
-
-                <div>
-                  <dt>Annotation type</dt>
-                  <dd>{project.default_annotation_type}</dd>
-                </div>
-
-                <div>
-                  <dt>Preset</dt>
-                  <dd>{preset.label}</dd>
-                </div>
-
-                <div>
-                  <dt>Truth policy</dt>
-                  <dd>Scientist verified</dd>
-                </div>
-              </dl>
-
-              <p>
-                Tool-specific controls stay inside each validated ReefVision
-                workspace. Layout visibility is saved locally for this project.
-              </p>
+      {!fullWidth &&
+        !layout.inspectorCollapsed &&
+        !layout.inspectorDetached && (
+          <aside
+            id="reefvision-workspace-inspector"
+            className="rv-workbench-inspector"
+            aria-label="Workspace inspector"
+          >
+            <div className="rv-inspector-heading">
+              <p className="eyebrow">Inspector</p>
+              <label className="rv-inspector-size">
+                Width
+                <input
+                  type="range"
+                  min="240"
+                  max="520"
+                  step="8"
+                  value={layout.inspectorWidth}
+                  aria-label="Inspector width"
+                  onChange={(e) =>
+                    patchLayout({ inspectorWidth: Number(e.target.value) })
+                  }
+                />
+              </label>
             </div>
-          )}
-        </aside>
-      )}
+
+            {inspector ?? (
+              <div className="rv-inspector-card">
+                <strong>Project context</strong>
+
+                <dl>
+                  <div>
+                    <dt>Active classes</dt>
+                    <dd>
+                      {
+                        project.label_classes.filter((item) => item.is_active)
+                          .length
+                      }
+                    </dd>
+                  </div>
+
+                  <div>
+                    <dt>Annotation type</dt>
+                    <dd>{project.default_annotation_type}</dd>
+                  </div>
+
+                  <div>
+                    <dt>Preset</dt>
+                    <dd>{preset.label}</dd>
+                  </div>
+
+                  <div>
+                    <dt>Truth policy</dt>
+                    <dd>Scientist verified</dd>
+                  </div>
+                </dl>
+
+                <p>
+                  Tool-specific controls stay inside each validated ReefVision
+                  workspace. Layout visibility is saved locally for this
+                  project.
+                </p>
+              </div>
+            )}
+          </aside>
+        )}
     </section>
   );
 }

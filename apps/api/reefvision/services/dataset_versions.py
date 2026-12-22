@@ -154,7 +154,9 @@ class DatasetVersionService:
             manifest_json=version.manifest_json,
         )
 
-    def _eligible_images(self, project_id: str, statuses: list[str]) -> list[CandidateImage]:
+    def _eligible_images(
+        self, project_id: str, statuses: list[str], *, image_ids: set[str] | None = None
+    ) -> list[CandidateImage]:
         image_statement = (
             select(ImageAsset)
             .where(
@@ -163,6 +165,8 @@ class DatasetVersionService:
             )
             .order_by(ImageAsset.created_at.desc(), ImageAsset.id)
         )
+        if image_ids is not None:
+            image_statement = image_statement.where(ImageAsset.id.in_(image_ids))
         images = list(self.session.scalars(image_statement))
         if not images:
             return []
@@ -364,14 +368,28 @@ class DatasetVersionService:
             self._parent_items(candidates[0].image.project_id, request) if candidates else {}
         )
         fixed_assignments = {image_id: item.split for image_id, item in parent_items.items()}
+        group_assignments: dict[str, str] = {}
+        for item in parent_items.values():
+            if (
+                item.group_key is not None
+                and group_assignments.setdefault(item.group_key, item.split) != item.split
+            ):
+                raise ValidationError("A parent group has conflicting frozen split assignments")
         for candidate in candidates:
             parent_item = parent_items.get(candidate.image.id)
-            if parent_item is None:
-                continue
-            if parent_item.group_key != candidate.image.group_key:
+            if parent_item is not None and parent_item.group_key != candidate.image.group_key:
                 raise ValidationError(
                     "Parent split reuse requires matching group keys for reused images"
                 )
+            group = candidate.image.group_key
+            if group is not None and group in group_assignments:
+                fixed_assignments[candidate.image.id] = group_assignments[group]
+        from reefvision.services.ecosystem_lineage import train_pins
+
+        for image_id in train_pins(candidates):
+            if fixed_assignments.get(image_id, "train") != "train":
+                raise ValidationError("Synthetic source lineage conflicts with a frozen split")
+            fixed_assignments[image_id] = "train"
         for image_id, split in manual_assignments.items():
             existing = fixed_assignments.get(image_id)
             if existing is not None and existing != split:

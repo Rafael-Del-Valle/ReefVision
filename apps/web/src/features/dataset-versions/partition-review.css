@@ -1,0 +1,14 @@
+.version-distribution-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.version-distribution-scroll table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.version-distribution-scroll th,
+.version-distribution-scroll td {
+  padding: 0.35rem 0.5rem;
+  vertical-align: top;
+}

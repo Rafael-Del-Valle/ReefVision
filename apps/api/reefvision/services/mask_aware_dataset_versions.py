@@ -52,6 +52,45 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def mask_dataset_manifest(
+    version: DatasetVersion, project: dict[str, Any], manifest_items: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Build the canonical header for a mask-aware immutable dataset."""
+    return {
+        "schema_version": MASK_AWARE_SCHEMA_VERSION,
+        "reefvision_version": __version__,
+        "project": project,
+        "dataset_version": {
+            "id": version.id,
+            "version_number": version.version_number,
+            "name": version.name,
+            "notes": version.notes,
+            "parent_version_id": version.parent_version_id,
+            "status": "complete",
+            "created_by": version.created_by,
+            "created_at": version.created_at.isoformat(),
+        },
+        "split_config": {
+            "requested_split_method": version.requested_split_method,
+            "resolved_split_method": version.resolved_split_method,
+            "requested_ratios": version.requested_ratios_json,
+            "achieved_ratios": version.achieved_ratios_json,
+            "split_seed": version.split_seed,
+            "reuse_parent_assignments": version.reuse_parent_assignments,
+            "eligible_annotation_statuses": (version.eligible_annotation_statuses_json),
+            "warnings": version.warnings_json,
+            "missing_group_key_count": version.missing_group_key_count,
+        },
+        "summary": {
+            "image_count": version.image_count,
+            "annotation_count": version.annotation_count,
+            "mask_annotation_count": version.mask_annotation_count,
+        },
+        "class_map": version.class_map_json,
+        "items": manifest_items,
+    }
+
+
 class MaskAwareDatasetVersionService(DatasetVersionService):
     """Extend immutable dataset versions with verified polygon and raster masks."""
 
@@ -152,12 +191,14 @@ class MaskAwareDatasetVersionService(DatasetVersionService):
         request: DatasetVersionCreateRequest,
         *,
         commit: bool = True,
+        image_ids: set[str] | None = None,
     ) -> DatasetVersionResponse:
         project = self._project(project_id)
         self._parent_version(project.id, request.parent_version_id)
         candidates = self._eligible_images(
             project.id,
             list(request.eligible_annotation_statuses),
+            image_ids=image_ids,
         )
         if not candidates:
             raise ValidationError("No images match the selected annotation statuses")
@@ -243,43 +284,9 @@ class MaskAwareDatasetVersionService(DatasetVersionService):
             self.versions.add_item(dataset_item)
             manifest_items.append({**item_payload, "snapshot_sha256": snapshot_sha256})
 
-        manifest: dict[str, Any] = {
-            "schema_version": MASK_AWARE_SCHEMA_VERSION,
-            "reefvision_version": __version__,
-            "project": {
-                "id": project.id,
-                "name": project.name,
-                "slug": project.slug,
-            },
-            "dataset_version": {
-                "id": version.id,
-                "version_number": version.version_number,
-                "name": version.name,
-                "notes": version.notes,
-                "parent_version_id": version.parent_version_id,
-                "status": "complete",
-                "created_by": version.created_by,
-                "created_at": version.created_at.isoformat(),
-            },
-            "split_config": {
-                "requested_split_method": version.requested_split_method,
-                "resolved_split_method": version.resolved_split_method,
-                "requested_ratios": version.requested_ratios_json,
-                "achieved_ratios": version.achieved_ratios_json,
-                "split_seed": version.split_seed,
-                "reuse_parent_assignments": version.reuse_parent_assignments,
-                "eligible_annotation_statuses": (version.eligible_annotation_statuses_json),
-                "warnings": version.warnings_json,
-                "missing_group_key_count": version.missing_group_key_count,
-            },
-            "summary": {
-                "image_count": version.image_count,
-                "annotation_count": version.annotation_count,
-                "mask_annotation_count": version.mask_annotation_count,
-            },
-            "class_map": version.class_map_json,
-            "items": manifest_items,
-        }
+        manifest = mask_dataset_manifest(
+            version, {"id": project.id, "name": project.name, "slug": project.slug}, manifest_items
+        )
         version.manifest_json = manifest
         version.manifest_sha256 = canonical_json_sha256(manifest)
         version.status = "complete"

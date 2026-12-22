@@ -6,10 +6,14 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.engine import make_url
 
@@ -17,11 +21,13 @@ from reefvision import __version__
 from reefvision.config import Settings
 from reefvision.domain.errors import ValidationError
 from reefvision.storage.datasets import canonical_json_bytes, canonical_json_sha256
-from reefvision.storage.projects import resolve_managed_project_path
+from reefvision.storage.projects import filesystem_io_path, resolve_managed_project_path
 
+backup_io_path = filesystem_io_path
 BACKUP_FORMAT_VERSION = "1.0"
 BACKUP_MANIFEST_FILENAME = "backup-manifest.json"
 BACKUP_COMPLETION_MARKER_FILENAME = "backup-complete.json"
+BACKUP_DIRECTORY = "bk"
 
 
 @dataclass(frozen=True)
@@ -65,8 +71,8 @@ def default_backup_paths(
     database_filename: str,
 ) -> tuple[str, str, str, str]:
     _ = created_at_label
-    root = f"bk/{backup_id[:8]}"
-    staging = f"bk/.t/{backup_id[:8]}"
+    root = f"{BACKUP_DIRECTORY}/{backup_id[:8]}"
+    staging = f"{BACKUP_DIRECTORY}/.t/{backup_id[:8]}"
     manifest = f"{root}/{BACKUP_MANIFEST_FILENAME}"
     completion = f"{root}/{BACKUP_COMPLETION_MARKER_FILENAME}"
     _ = database_filename
@@ -77,6 +83,131 @@ def backup_root_path(settings: Settings, relative_path: str) -> Path:
     return resolve_managed_project_path(settings, relative_path)
 
 
+def is_profile_local_path(parts: tuple[str, ...]) -> bool:
+    """Identify profile-scoped checkpoint approvals and operating-system worker locks."""
+    if not parts:
+        return False
+    first = parts[0].casefold()
+    return (
+        first == "checkpoint-approvals"
+        or (len(parts) == 1 and first == "compute-worker.lock")
+        or (
+            len(parts) == 2
+            and first == "runtime"
+            and parts[1].casefold() == "headless-session.lock"
+        )
+    )
+
+
+def _live_profile_entries(data_root: Path) -> Iterator[Path]:
+    # Recovery copies and in-flight restores have their own database and files.
+    # Prune at the profile root so a project asset with the same name is preserved.
+    for entry in data_root.iterdir():
+        if is_profile_local_path((entry.name,)) or os.path.normcase(entry.name) in {
+            BACKUP_DIRECTORY,
+            "backups",
+            "recoveries",
+            ".t",
+        }:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            yield from entry.rglob("*")
+        else:
+            yield entry
+
+
+def backup_member_path(root: Path, member: str) -> Path:
+    """Validate a managed inventory member before opening it with platform I/O."""
+    relative = PurePosixPath(member)
+    if (
+        not relative.parts
+        or relative.is_absolute()
+        or ".." in relative.parts
+        or (os.name == "nt" and (":" in member or "\\" in member))
+    ):
+        raise ValidationError("Backup inventory path is not a relative managed path")
+    candidate = root.joinpath(*relative.parts)
+    filesystem_root = backup_io_path(root).resolve()
+    if not backup_io_path(candidate).resolve().is_relative_to(filesystem_root):
+        raise ValidationError("Backup inventory path escapes its managed directory")
+    return candidate
+
+
+def restore_staging_path(settings: Settings, job_id: str) -> Path:
+    """Address a single restore job's private directory across process restarts."""
+    root = backup_io_path(settings.resolved_data_dir).resolve()
+    workspace = root / ".t" / UUID(job_id).hex
+    if workspace.resolve() != workspace:
+        raise ValidationError("Restore staging must be a directory inside the managed profile")
+    return workspace
+
+
+def discard_restore_staging(settings: Settings, job_id: str) -> None:
+    workspace = restore_staging_path(settings, job_id)
+    if workspace.exists():
+        shutil.rmtree(workspace)
+
+
+def restore_metadata_filenames(
+    inventory: list[dict[str, Any]], database_filename: str
+) -> tuple[str, str]:
+    """Choose a pair outside the archived profile's top-level names, including directories."""
+    occupied = {database_filename.casefold()}
+    for entry in inventory:
+        parts = PurePosixPath(entry["path"]).parts
+        if len(parts) >= 2 and parts[0] == "data":
+            occupied.add(parts[1].casefold())
+    generation = 1
+    while True:
+        suffix = "" if generation == 1 else f"-{generation}"
+        receipt = f"restore-receipt{suffix}.json"
+        marker = f"restored-from-backup-complete{suffix}.json"
+        if receipt not in occupied and marker not in occupied:
+            return receipt, marker
+        generation += 1
+
+
+def write_restore_metadata(
+    staging: Path,
+    receipt_filename: str,
+    marker_filename: str,
+    *,
+    job_id: str,
+    request: dict[str, Any],
+    completion_source: Path,
+) -> None:
+    receipt = {
+        "restore_job_id": job_id,
+        "backup_id": request["backup_id"],
+        "source_backup_path": request["backup_path"],
+        "restored_destination": request["destination_path"],
+        "restored_at": datetime.now(UTC).isoformat(),
+    }
+    with backup_io_path(staging / receipt_filename).open("x", encoding="utf-8") as target:
+        json.dump(receipt, target, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    with (
+        backup_io_path(completion_source).open("rb") as source,
+        backup_io_path(staging / marker_filename).open("xb") as target_marker,
+    ):
+        shutil.copyfileobj(source, target_marker)
+
+
+def has_restore_job_receipt(destination: Path, job_id: str, request: dict[str, Any]) -> bool:
+    try:
+        path = backup_member_path(
+            destination, request.get("restore_receipt_filename", "restore-receipt.json")
+        )
+        receipt = json.loads(backup_io_path(path).read_text(encoding="utf-8"))
+    except (FileNotFoundError, NotADirectoryError, UnicodeError, json.JSONDecodeError):
+        return False
+    return isinstance(receipt, dict) and (
+        receipt.get("restore_job_id") == job_id
+        and receipt.get("backup_id") == request["backup_id"]
+        and receipt.get("source_backup_path") == request["backup_path"]
+        and receipt.get("restored_destination") == request["destination_path"]
+    )
+
+
 def build_backup_plan(
     settings: Settings,
     *,
@@ -84,13 +215,21 @@ def build_backup_plan(
     include_exports: bool,
     include_logs: bool,
 ) -> BackupPlan:
-    if not database_path.is_file():
+    database_io_path = backup_io_path(database_path)
+    if not database_io_path.is_file():
         raise ValidationError("The configured ReefVision database file is missing")
 
     data_root = settings.resolved_data_dir
+    data_io_root = backup_io_path(data_root)
     data_files: list[BackupFileCandidate] = []
     included_sections = ["database", "projects", "thumbnails", "models"]
-    excluded_sections = ["backups", "transient staging directories"]
+    excluded_sections = [
+        "backups",
+        "recoveries",
+        "transient staging directories",
+        "worker locks",
+        "checkpoint approvals",
+    ]
     if include_logs:
         included_sections.append("logs")
     else:
@@ -100,13 +239,13 @@ def build_backup_plan(
     else:
         excluded_sections.append("exports")
 
-    for path in sorted(data_root.rglob("*")):
+    for path in _live_profile_entries(data_io_root):
         if not path.is_file():
             continue
         resolved = path.resolve()
-        if resolved == database_path:
+        if resolved == database_io_path:
             continue
-        relative = path.relative_to(data_root)
+        relative = path.relative_to(data_io_root)
         if _should_exclude(relative, include_exports=include_exports, include_logs=include_logs):
             continue
         data_files.append(
@@ -125,7 +264,7 @@ def build_backup_plan(
         data_files=sorted(data_files, key=lambda item: item.backup_path),
         included_sections=sorted(set(included_sections)),
         excluded_sections=sorted(set(excluded_sections)),
-        estimated_total_size_bytes=database_path.stat().st_size
+        estimated_total_size_bytes=database_io_path.stat().st_size
         + sum(item.size_bytes for item in data_files),
     )
 
@@ -150,10 +289,21 @@ def create_sqlite_snapshot(source_path: Path, destination_path: Path) -> None:
         raise
 
 
-def copy_file_with_sha256(source_path: Path, destination_path: Path) -> tuple[str, int]:
+def copy_file_with_sha256(
+    source_path: Path, destination_path: Path, *, staged: bool = False
+) -> tuple[str, int]:
+    source_path = backup_io_path(source_path)
+    destination_path = backup_io_path(destination_path)
     destination_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination_path.with_suffix(destination_path.suffix + ".part")
-    temporary.unlink(missing_ok=True)
+    # A private, unpublished restore tree is committed as a whole. It needs no
+    # second level of temporary file names that makes Windows paths longer.
+    temporary = (
+        destination_path
+        if staged
+        else destination_path.with_suffix(destination_path.suffix + ".part")
+    )
+    if not staged:
+        temporary.unlink(missing_ok=True)
     digest = hashlib.sha256()
     total = 0
     try:
@@ -164,17 +314,19 @@ def copy_file_with_sha256(source_path: Path, destination_path: Path) -> tuple[st
                 total += len(chunk)
             destination.flush()
             os.fsync(destination.fileno())
-        os.replace(temporary, destination_path)
+        if not staged:
+            os.replace(temporary, destination_path)
         return digest.hexdigest(), total
     except Exception:
-        temporary.unlink(missing_ok=True)
+        if not staged:
+            temporary.unlink(missing_ok=True)
         raise
 
 
 def hash_file(path: Path) -> tuple[str, int]:
     digest = hashlib.sha256()
     total = 0
-    with path.open("rb") as handle:
+    with backup_io_path(path).open("rb") as handle:
         while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
             total += len(chunk)
@@ -250,11 +402,13 @@ def verify_backup_directory(backup_root: Path, *, backup_id: str) -> dict[str, A
     file_count = 0
 
     manifest: dict[str, Any] | None = None
-    if not manifest_path.is_file():
+    manifest_io_path = backup_io_path(manifest_path)
+    completion_io_path = backup_io_path(completion_path)
+    if not manifest_io_path.is_file():
         errors.append("Backup manifest is missing.")
     else:
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = json.loads(manifest_io_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             errors.append(f"Backup manifest could not be read: {exc}")
 
@@ -307,8 +461,12 @@ def verify_backup_directory(backup_root: Path, *, backup_id: str) -> dict[str, A
                     continue
                 seen_paths.add(relative_path)
                 computed_total += size_bytes
-                path = backup_root / PurePosixPath(relative_path)
-                if not path.is_file():
+                try:
+                    path = backup_member_path(backup_root, relative_path)
+                except ValidationError as exc:
+                    errors.append(str(exc))
+                    continue
+                if not backup_io_path(path).is_file():
                     missing_files.append(relative_path)
                     continue
                 actual_sha256, actual_size = hash_file(path)
@@ -320,10 +478,10 @@ def verify_backup_directory(backup_root: Path, *, backup_id: str) -> dict[str, A
             if total_size_bytes is not None and computed_total != total_size_bytes:
                 warnings.append("The manifest total size does not match the inventory sum.")
 
-    completion_marker_present = completion_path.is_file()
+    completion_marker_present = completion_io_path.is_file()
     if completion_marker_present:
         try:
-            completion = json.loads(completion_path.read_text(encoding="utf-8"))
+            completion = json.loads(completion_io_path.read_text(encoding="utf-8"))
             if not isinstance(completion, dict):
                 raise ValueError("Completion marker is not a JSON object")
             expected_backup_id = _string_value(completion.get("backup_id"))
@@ -379,7 +537,7 @@ def _should_exclude(
     parts = relative_path.parts
     if not parts:
         return False
-    if parts[0] == "backups":
+    if is_profile_local_path(parts):
         return True
     if parts[0] == "logs" and not include_logs:
         return True

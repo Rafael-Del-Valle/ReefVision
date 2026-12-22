@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import ExifTags, Image
+from sqlalchemy import event
 
 from reefvision.config import Settings
 from reefvision.db.base import Base
@@ -237,6 +238,26 @@ def test_gallery_pagination_filters_and_updates_are_stable(client: TestClient) -
     assert by_group["total"] == 1
 
 
+def test_exact_gallery_lookup_reads_matching_image_rows_once(client: TestClient) -> None:
+    project_id = create_project(client)["id"]
+    import_one(client, project_id, filename="specimen.png")
+    engine = cast(FastAPI, client.app).state.engine
+    queries: list[str] = []
+
+    def collect(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        queries.append(statement.lower())
+
+    event.listen(engine, "before_cursor_execute", collect)
+    try:
+        response = client.get(
+            f"/api/v1/projects/{project_id}/images", params={"filename": "SPECIMEN", "page_size": 1}
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", collect)
+    assert response.json()["total"] == 1
+    assert len([sql for sql in queries if "from images" in sql and "like" in sql]) == 1
+
+
 def test_running_jobs_are_recovered_without_losing_records(client: TestClient) -> None:
     project = create_project(client)
     report = import_one(client, project["id"])
@@ -253,6 +274,83 @@ def test_running_jobs_are_recovered_without_losing_records(client: TestClient) -
     recovered = client.get(f"/api/v1/jobs/{job_id}").json()
     assert recovered["status"] == "queued"
     assert "Recovered" in recovered["error_message"]
+
+
+def test_jpeg_mpo_preserves_all_bytes_but_labels_only_primary_pixels(client: TestClient) -> None:
+    from hashlib import sha256
+
+    project = create_project(client)
+    primary = Image.new("RGB", (64, 48), (240, 20, 10))
+    auxiliary = Image.new("RGB", (16, 12), (10, 20, 240))
+    buf = BytesIO()
+    primary.save(buf, format="MPO", save_all=True, append_images=[auxiliary])
+    original = buf.getvalue()
+    report = import_one(client, project["id"], filename="camera-pair.JPG", content=original)
+    assert len(report["successful"]) == 1, report
+    item = report["successful"][0]
+    url = "/api/v1/images/" + item["image_id"]
+    asset = client.get(url).json()
+    assert asset["sha256"] == sha256(original).hexdigest()
+    assert (asset["width_px"], asset["height_px"], asset["media_type"]) == (64, 48, "image/jpeg")
+    meta = asset["metadata_json"]
+    assert meta["format"] == "MPO"
+    assert meta["mpo"]["frame_count"] == 2 and meta["mpo"]["auxiliary_frame_count"] == 1
+    assert (
+        meta["mpo"]["selected_frame"] == 0
+        and meta["mpo"]["frame_roles"][0] == "Baseline MP Primary Image"
+    )
+    listing = client.get("/api/v1/projects/" + project["id"] + "/images").json()
+    assert listing["items"][0]["mpo_auxiliary_frame_count"] == 1
+    assert client.get(url + "/content").content == original
+    app = cast(FastAPI, client.app)
+    assert process_thumbnail_job(
+        app.state.settings, app.state.session_factory, item["thumbnail_job_id"]
+    )
+    for route, fmt in (("thumbnail", "JPEG"), ("display", "PNG")):
+        response = client.get(url + "/" + route)
+        assert response.is_success, response.text
+        with Image.open(BytesIO(response.content)) as frame:
+            assert frame.format == fmt and frame.size == (64, 48)
+            red, _, blue = frame.convert("RGB").getpixel((32, 24))
+            assert red > 200 and blue < 50
+    assert client.get(url + "/annotations").json()["mask_annotations"] == []
+    from reefvision.tests.test_mask_dataset_exports import _run_export
+
+    annotation = client.put(
+        url + "/annotations",
+        json={
+            "base_revision": 0,
+            "annotation_status": "reviewed",
+            "annotations": [
+                {
+                    "id": "c4e5cd27-d9c6-4a60-a86b-4bcc99611b0f",
+                    "label_class_id": project["label_classes"][0]["id"],
+                    "x_min": 32,
+                    "y_min": 24,
+                    "x_max": 48,
+                    "y_max": 36,
+                }
+            ],
+        },
+    )
+    assert annotation.is_success, annotation.text
+    version = client.post(
+        "/api/v1/projects/" + project["id"] + "/dataset-versions",
+        json={
+            "name": "Primary study",
+            "eligible_annotation_statuses": ["reviewed"],
+            "split_method": "manual",
+            "manual_assignments": [{"image_id": item["image_id"], "split": "train"}],
+        },
+    )
+    assert version.is_success, version.text
+    export = _run_export(client, version_id=version.json()["id"], export_format="yolo_detection")
+    folder = app.state.settings.resolved_data_dir / str(export["output_path"])
+    assert [p.read_bytes() for p in folder.glob("images/train/*")] == [original]
+    assert [p.read_text().strip() for p in folder.glob("labels/train/*.txt")] == [
+        "0 0.62500000 0.62500000 0.25000000 0.25000000"
+    ]
+    assert client.get(url + "/content").content == original
 
 
 def test_supported_image_formats_import(client: TestClient) -> None:

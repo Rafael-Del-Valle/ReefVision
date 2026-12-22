@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import zipfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from reefvision.db.models import (
     ExperimentRecord,
@@ -19,9 +20,17 @@ from reefvision.db.models import (
     PoseLandmarkSchemaRevision,
     PoseModelSchemaBinding,
     PoseTrainingDataset,
+    ProjectExchangePackage,
     TrainingRun,
 )
-from reefvision.domain.errors import ConflictError, NotFoundError, ValidationError
+from reefvision.domain.errors import (
+    CheckpointApprovalRequired,
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+)
+from reefvision.ml.model_bundles import checkpoint_requires_trust, require_checkpoint_trust
+from reefvision.ml.provider_hub import require_image_inference_provider
 from reefvision.ml.semantic_segmentation import (
     NNUNET_PROVIDER_ID,
     SEMANTIC_SEGMENTATION_TASK,
@@ -33,10 +42,28 @@ from reefvision.schemas.models import (
     PoseLandmarkSchemaUpdateRequest,
     RegisterModelFromRunRequest,
 )
+from reefvision.services.image_adjustments_v18 import adjusted_inference_binding
+from reefvision.services.model_runtime import ModelRuntimeService, pinned_job_settings
+from reefvision.services.pose_schemas import (
+    ANATOMY_SCHEMA_VERSION,
+    checkpoint_definition,
+    definition_for_revision,
+)
+from reefvision.services.pose_training_exports import PoseTrainingExportService
+from reefvision.services.project_exchange_pose_training import (
+    checkpoint_schema_matches,
+    recover_imported_pose_training,
+)
 from reefvision.services.segmentation_models import SegmentationModelService
+from reefvision.services.workflow_pose_sources import verify_pose_dataset_separation
+from reefvision.storage.checkpoint_approvals import (
+    remember_checkpoint_approval,
+    verified_registered_checkpoint,
+)
 from reefvision.storage.datasets import canonical_json_sha256
 from reefvision.storage.models import copy_model_file, hash_model_file
 from reefvision.storage.projects import resolve_managed_project_path
+from reefvision.storage.training import verify_pose_checkpoint_digest
 
 SEMANTIC_MODEL_PURPOSE = "semantic_segmenter"
 SEMANTIC_BUNDLE_METADATA = "reefvision-semantic-model.json"
@@ -86,12 +113,12 @@ class SemanticModelService(SegmentationModelService):
                 "Only completed pose-training runs with a finalized checkpoint can be registered"
             )
 
-        if run.provider_id != "ultralytics":
+        if run.provider_id not in {"reefpose", "ultralytics"}:
             raise ValidationError(
-                "Phase 10B trained-pose registration currently supports "
-                "Ultralytics pose checkpoints only"
+                "Trained-pose registration supports ReefPose and Ultralytics checkpoints only"
             )
 
+        recover_imported_pose_training(self.session, run)
         artifact_manifest = dict(run.artifact_manifest_json or {})
 
         split_manifest_raw = artifact_manifest.get("pose_split_manifest")
@@ -192,6 +219,10 @@ class SemanticModelService(SegmentationModelService):
         if revision.content_hash != schema_hash:
             raise ValidationError("Frozen pose landmark-schema content hash changed")
 
+        schema = self.session.get(PoseLandmarkSchema, schema_id)
+        if schema is None or schema.project_id != project_id:
+            raise ValidationError("Frozen pose landmark schema no longer belongs to this project")
+
         validation_dataset_id = (
             str(
                 artifact_manifest.get("pose_validation_dataset_id")
@@ -234,6 +265,12 @@ class SemanticModelService(SegmentationModelService):
                     "Pose validation dataset landmark schema no longer "
                     "matches the trained model schema"
                 )
+            verify_pose_dataset_separation(self.session, training_dataset, validation_dataset)
+            PoseTrainingExportService(
+                self.session, self.settings
+            ).verify_completed_frame_separation(
+                training_dataset.id, validation_dataset.id, artifact_manifest
+            )
 
         source_path = resolve_managed_project_path(
             self.settings,
@@ -242,6 +279,11 @@ class SemanticModelService(SegmentationModelService):
 
         if not source_path.is_file():
             raise ValidationError("Trained pose checkpoint is missing")
+
+        actual_checkpoint_sha256, actual_checkpoint_size = hash_model_file(source_path)
+        verify_pose_checkpoint_digest(
+            artifact_manifest, run.result_checkpoint_path, actual_checkpoint_sha256
+        )
 
         # Inspect before registration so a malformed or incompatible
         # checkpoint cannot leave behind a partially registered model.
@@ -281,6 +323,23 @@ class SemanticModelService(SegmentationModelService):
                 f"schema defines {revision.keypoint_count}"
             )
 
+        if run.provider_id == "reefpose":
+            checkpoint_labels = inspected.metadata.get("pose_landmark_labels")
+            if checkpoint_labels != list(revision.expanded_labels_json):
+                raise ValidationError(
+                    "ReefPose checkpoint landmark labels do not match the frozen schema"
+                )
+            anatomy = inspected.metadata.get("reefpose_anatomy_schema")
+            if not isinstance(anatomy, dict) or (
+                not checkpoint_schema_matches(
+                    self.session, run, anatomy.get("schema_id"), revision.schema_id
+                )
+                or anatomy.get("revision") != revision.revision
+            ):
+                raise ValidationError(
+                    "ReefPose checkpoint anatomy identity does not match the frozen schema"
+                )
+
         experiment = self.session.scalar(
             select(ExperimentRecord).where(ExperimentRecord.training_run_id == run.id)
         )
@@ -288,12 +347,22 @@ class SemanticModelService(SegmentationModelService):
         schema_snapshot = {
             "schema_version": revision.schema_version,
             "schema_id": revision.schema_id,
+            "schema_name": schema.name,
             "schema_revision": revision.revision,
             "groups": list(revision.groups_json),
             "expanded_labels": list(revision.expanded_labels_json),
             "keypoint_count": (revision.keypoint_count),
             "allows_repeated_labels": (revision.allows_repeated_labels),
             "content_hash": (revision.content_hash),
+            **(
+                {
+                    "definition": dict(revision.definition_json),
+                    "landmarks": list(revision.definition_json.get("landmarks", [])),
+                    "edges": list(revision.definition_json.get("edges", [])),
+                }
+                if revision.definition_json is not None
+                else {}
+            ),
         }
 
         metadata_overrides: dict[
@@ -307,6 +376,11 @@ class SemanticModelService(SegmentationModelService):
             "source_split_manifest_sha256": (run.split_manifest_sha256),
             "source_result_checkpoint_path": (run.result_checkpoint_path),
             "source_metrics": dict(run.metrics_json or {}),
+            "source_training_config": dict(run.training_config_json or {}),
+            "source_device": run.device,
+            "source_precision": run.precision,
+            "source_checkpoint_sha256": actual_checkpoint_sha256,
+            "source_checkpoint_size_bytes": actual_checkpoint_size,
             "source_experiment_id": (experiment.id if experiment is not None else None),
             "source_pose_training_dataset_id": (training_dataset.id),
             "source_pose_training_dataset_manifest_sha256": (training_dataset.manifest_sha256),
@@ -322,7 +396,12 @@ class SemanticModelService(SegmentationModelService):
             "pose_landmark_schema": (schema_snapshot),
         }
 
-        display_name = payload.display_name or f"{run.run_name} pose"
+        default_display_name = (
+            f"{run.run_name} pose {run.id[:8]}"
+            if run.provider_id == "reefpose"
+            else f"{run.run_name} pose"
+        )
+        display_name = payload.display_name or default_display_name
 
         registered = self._register_model_path(
             project_id,
@@ -337,8 +416,10 @@ class SemanticModelService(SegmentationModelService):
 
         model = self._model(registered.id)
 
-        if model.task != "pose" or model.provider_name != "ultralytics":
-            raise ValidationError("Registered trained model is not an Ultralytics pose model")
+        if model.task != "pose" or model.provider_name != run.provider_id:
+            raise ValidationError(
+                "Registered trained model provider/task differs from the completed pose run"
+            )
 
         binding = self.session.get(
             PoseModelSchemaBinding,
@@ -363,15 +444,67 @@ class SemanticModelService(SegmentationModelService):
             )
 
         model_metadata = dict(model.metadata_json or {})
-
-        model_metadata.update(metadata_overrides)
-
-        model.metadata_json = model_metadata
+        # The registry deduplicates identical checkpoint bytes across runs. Its
+        # original training record remains the source of the model in Model Hub.
+        if model_metadata.get("source_training_run_id") is None:
+            model.metadata_json = {**model_metadata, **metadata_overrides}
 
         self.session.commit()
         self.session.refresh(model)
 
         return ModelRegistrationResponse.model_validate(model)
+
+    def _check_run_checkpoint_trust(
+        self,
+        run: TrainingRun,
+        checkpoint: Path,
+        approved_sha256: str | None,
+    ) -> str | None:
+        project = self._project(run.project_id)
+        project_root = resolve_managed_project_path(self.settings, project.storage_root)
+        if not checkpoint.is_relative_to(project_root):
+            raise ValidationError("The completed training checkpoint must belong to its project")
+        policy = self.settings.allow_unsafe_pickled_models
+        if not checkpoint_requires_trust(
+            checkpoint,
+            purpose="detector" if run.task == "pose" else run.task,
+            provider_name=run.provider_id,
+        ):
+            return None
+        if policy is not None:
+            require_checkpoint_trust(policy, approved=False)
+            return None
+        actual, _ = hash_model_file(checkpoint)
+        manifest = run.artifact_manifest_json or {}
+        expected = manifest.get("result_checkpoint_sha256") or manifest.get("bundle_sha256")
+        if expected and actual != expected:
+            raise ValidationError("The training checkpoint checksum changed after completion")
+        if approved_sha256 == actual:
+            return actual
+        job = self.session.get(Job, run.job_id) if run.job_id else None
+        root = resolve_managed_project_path(
+            self.settings, f"{project.storage_root}/training/{run.id}"
+        )
+        if (
+            expected == actual
+            and checkpoint.is_relative_to(root)
+            and job is not None
+            and job.status == "succeeded"
+            and job.job_type == "training"
+            and job.project_id == run.project_id
+            and job.request_json.get("training_run_id") == run.id
+        ):
+            # Exchange imports recreate both runs and jobs. Only a local completion
+            # may convey automatic trust in the checkpoint bytes.
+            imports = self.session.scalars(
+                select(ProjectExchangePackage).where(
+                    ProjectExchangePackage.project_id == project.id,
+                    ProjectExchangePackage.direction == "import",
+                )
+            )
+            if not any(run.id in item.options_json.get("id_map", {}).values() for item in imports):
+                return actual
+        raise CheckpointApprovalRequired(checkpoint.name, actual)
 
     def register_model_from_run(
         self,
@@ -381,14 +514,57 @@ class SemanticModelService(SegmentationModelService):
         run = self.session.get(TrainingRun, payload.training_run_id)
         if run is None:
             raise NotFoundError("Training run not found")
+        if run.project_id != project_id:
+            raise ValidationError("Training runs must belong to the selected project")
+        approved_digest = None
+        if run.status == "completed" and run.result_checkpoint_path:
+            candidate_path = resolve_managed_project_path(self.settings, run.result_checkpoint_path)
+            if candidate_path.is_file():
+                approved_digest = self._check_run_checkpoint_trust(
+                    run, candidate_path, payload.approved_checkpoint_sha256
+                )
+        if run.registered_model_id and run.result_checkpoint_path:
+            original = self._model(run.registered_model_id)
+            checkpoint = resolve_managed_project_path(self.settings, run.result_checkpoint_path)
+            if not checkpoint.is_file() or hash_model_file(checkpoint)[0] != original.sha256:
+                raise ConflictError(
+                    "The completed checkpoint no longer matches this run's registered model"
+                )
         if run.task == "pose":
-            return self._register_pose_model_from_run(
-                project_id,
-                payload,
-                run,
+            model = self._register_pose_model_from_run(project_id, payload, run)
+        elif run.task == SEMANTIC_SEGMENTATION_TASK:
+            model = self._register_semantic_model_from_run(project_id, payload, run)
+        else:
+            model = super().register_model_from_run(project_id, payload)
+        if model.task != run.task or model.provider_name != run.provider_id:
+            raise ConflictError(
+                "The registered checkpoint does not match this training task and provider"
             )
-        if run.task != SEMANTIC_SEGMENTATION_TASK:
-            return super().register_model_from_run(project_id, payload)
+        if approved_digest is not None:
+            if model.sha256 != approved_digest:
+                raise ConflictError("The registered checkpoint changed after approval")
+            remember_checkpoint_approval(self.settings, model)
+        if run.registered_model_id != model.id:
+            linked = self.session.scalar(
+                update(TrainingRun)
+                .where(
+                    TrainingRun.id == run.id,
+                    TrainingRun.registered_model_id.is_(None)
+                    | (TrainingRun.registered_model_id == model.id),
+                )
+                .values(registered_model_id=model.id)
+                .returning(TrainingRun.id)
+            )
+            if linked is None:
+                raise ConflictError(
+                    "This training run is already associated with a different checkpoint"
+                )
+            self.session.commit()
+        return model
+
+    def _register_semantic_model_from_run(
+        self, project_id: str, payload: RegisterModelFromRunRequest, run: TrainingRun
+    ) -> ModelRegistrationResponse:
         if run.project_id != project_id:
             raise ValidationError("Training runs must belong to the selected project")
         if run.status != "completed" or not run.result_checkpoint_path:
@@ -518,6 +694,51 @@ class SemanticModelService(SegmentationModelService):
             ).encode("utf-8")
         ).hexdigest()
 
+        native_definition = None
+        schema_version = "pose-landmarks-0001"
+        if model.provider_name == "reefpose":
+            checkpoint_labels = metadata.get("pose_landmark_labels")
+            if isinstance(checkpoint_labels, list):
+                ordered = [str(item) for item in checkpoint_labels]
+                # Group counts cannot represent interleaved repeated structures.
+                # Require the group order and totals, then use the native slot order.
+                expected = [{"name": n, "count": c} for n, c in Counter(ordered).items()]
+                if expected != groups or (
+                    ordered != expanded_labels
+                    and not metadata.get("reefpose_anatomy_integrity_hash")
+                ):
+                    raise ValidationError(
+                        "ReefPose landmark order cannot differ from the checkpoint anatomy"
+                    )
+                expanded_labels = ordered
+                schema_payload["expanded_labels"] = ordered
+            current_schema = metadata.get("pose_landmark_schema")
+            legacy_hash = content_hash
+            if metadata.get("reefpose_anatomy_integrity_hash"):
+                if isinstance(current_schema, dict) and metadata.get(
+                    "source_pose_schema_content_hash"
+                ):
+                    # A trained model already pins the original immutable project revision.
+                    return ModelRegistrationResponse.model_validate(model)
+                native_definition = checkpoint_definition(metadata)
+                schema_version = ANATOMY_SCHEMA_VERSION
+                schema_payload["schema_version"] = schema_version
+                content_hash = canonical_json_sha256(native_definition)
+            immutable_hash = metadata.get("source_pose_schema_content_hash")
+            if immutable_hash is None and isinstance(current_schema, dict):
+                immutable_hash = current_schema.get("content_hash")
+                if (
+                    native_definition is not None
+                    and current_schema.get("schema_version") == "pose-landmarks-0001"
+                    and immutable_hash == legacy_hash
+                ):
+                    # Explicit Save appends a verified revision. Prior tracks retain their binding.
+                    immutable_hash = None
+            if isinstance(immutable_hash, str) and immutable_hash != content_hash:
+                raise ValidationError(
+                    "ReefPose landmark schema cannot differ from the checkpoint anatomy"
+                )
+
         binding = self.session.get(PoseModelSchemaBinding, model.id)
         if binding is None:
             schema = PoseLandmarkSchema(
@@ -529,7 +750,8 @@ class SemanticModelService(SegmentationModelService):
             schema_revision = PoseLandmarkSchemaRevision(
                 schema_id=schema.id,
                 revision=1,
-                schema_version="pose-landmarks-0001",
+                schema_version=schema_version,
+                definition_json=native_definition,
                 groups_json=groups,
                 expanded_labels_json=expanded_labels,
                 keypoint_count=len(expanded_labels),
@@ -538,6 +760,7 @@ class SemanticModelService(SegmentationModelService):
             )
             self.session.add(schema_revision)
             self.session.flush()
+            bound_revision = schema_revision
             binding = PoseModelSchemaBinding(
                 model_id=model.id,
                 schema_id=schema.id,
@@ -566,7 +789,8 @@ class SemanticModelService(SegmentationModelService):
                 existing_revision = PoseLandmarkSchemaRevision(
                     schema_id=binding.schema_id,
                     revision=next_revision,
-                    schema_version="pose-landmarks-0001",
+                    schema_version=schema_version,
+                    definition_json=native_definition,
                     groups_json=groups,
                     expanded_labels_json=expanded_labels,
                     keypoint_count=len(expanded_labels),
@@ -576,12 +800,17 @@ class SemanticModelService(SegmentationModelService):
                 self.session.add(existing_revision)
                 self.session.flush()
             binding.schema_revision = existing_revision.revision
+            bound_revision = existing_revision
 
+        definition = definition_for_revision(bound_revision)
         metadata["pose_landmark_schema"] = {
             **schema_payload,
             "schema_id": binding.schema_id,
             "schema_revision": binding.schema_revision,
             "content_hash": content_hash,
+            **({"definition": definition} if native_definition is not None else {}),
+            "landmarks": list(definition.get("landmarks", [])),
+            "edges": list(definition.get("edges", [])),
         }
         model.metadata_json = metadata
         self.session.commit()
@@ -596,7 +825,7 @@ class SemanticModelService(SegmentationModelService):
         project = self._project(project_id)
         model = self._model(payload.model_id)
         compatible = model.project_id == project.id and (
-            (model.purpose == "detector" and model.task == "detect")
+            (model.purpose == "detector" and model.task in {"detect", "pose"})
             or (model.purpose == "segmenter" and model.task == "segment")
             or (
                 model.purpose == SEMANTIC_MODEL_PURPOSE and model.task == SEMANTIC_SEGMENTATION_TASK
@@ -604,14 +833,51 @@ class SemanticModelService(SegmentationModelService):
         )
         if not compatible:
             raise ValidationError(
-                "Inference jobs require a compatible detector, instance segmenter, or "
-                "semantic segmenter from the same project"
+                "Inference jobs require a compatible detector, pose model, instance segmenter, "
+                "or semantic segmenter from the same project"
             )
+        require_image_inference_provider(model.provider_name, model.task)
+        pinned: dict[str, Any] = {}
+        if payload.tiling is not None:
+            if model.provider_name != "ultralytics" or model.task != "detect":
+                raise ValidationError("Rectangular tiling requires an Ultralytics detection model")
+            if payload.runtime_selection_id is not None:
+                raise ConflictError(
+                    "The reviewed runtime selection specifies whole-image inference"
+                )
+        if payload.runtime_selection_id is not None:
+            selection = ModelRuntimeService(self.session, self.settings).verify(
+                project_id, payload.runtime_selection_id, model_id=model.id
+            )
+            pinned = pinned_job_settings(selection)
+            for key in ("device", "confidence_threshold", "iou_threshold"):
+                if key in payload.model_fields_set and getattr(payload, key) != pinned[key]:
+                    raise ConflictError(
+                        "The requested inference settings differ from the reviewed selection"
+                    )
         images = self.images.list_by_ids(payload.image_ids)
         if len(images) != len(payload.image_ids):
             raise ValidationError("One or more requested images do not exist")
         if any(image.project_id != project_id for image in images):
             raise ValidationError("Inference images must belong to the same project as the model")
+        if payload.source_pins is not None:
+            from reefvision.services.inference_pins import verify_inference_pins
+
+            verify_inference_pins(self.settings, model, images, payload.source_pins)
+            pinned["source_pins"] = payload.source_pins.model_dump(mode="json")
+        verified_registered_checkpoint(self.settings, model)
+        adjusted = (
+            adjusted_inference_binding(
+                self.session,
+                self.settings,
+                project_id,
+                payload.image_ids,
+                payload.image_adjustment,
+                model,
+            )
+            if payload.image_adjustment is not None
+            else {}
+        )
         job = Job(
             project_id=project_id,
             job_type="inference",
@@ -632,6 +898,9 @@ class SemanticModelService(SegmentationModelService):
                     if payload.iou_threshold is not None
                     else self.settings.inference_default_iou
                 ),
+                **pinned,
+                **adjusted,
+                **({"tiling": payload.tiling.model_dump()} if payload.tiling is not None else {}),
             },
         )
         self.session.add(job)

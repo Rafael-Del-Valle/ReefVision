@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from sqlalchemy import DateTime, Float, String, Text
+from sqlalchemy import JSON, DateTime, Float, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from reefvision.db.base import Base
@@ -36,6 +36,11 @@ class Project(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     storage_root: Mapped[str] = mapped_column(String(500), nullable=False, unique=True)
     default_annotation_type: Mapped[str] = mapped_column(String(30), default="bbox", nullable=False)
+    # Historical fixture builders also load Project while exercising old
+    # revisions. Only callers reading guided settings need this newer column.
+    study_preferences: Mapped[dict[str, str | None] | None] = mapped_column(
+        JSON, nullable=True, deferred=True
+    )
     georeference_height_offset_m: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     georeference_height_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(

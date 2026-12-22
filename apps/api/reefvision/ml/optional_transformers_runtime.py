@@ -9,10 +9,22 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from reefvision.config import Settings
 from reefvision.domain.errors import ValidationError
+
+if TYPE_CHECKING:
+    from torch.nn import Module
+
+_Model = TypeVar("_Model", bound="Module")
+
+
+def prepare_inference_model(model: _Model, device: str) -> _Model:
+    """Move a loaded torch module in place and turn off training behavior."""
+    model.to(device)
+    model.eval()
+    return model
 
 
 @dataclass(frozen=True, slots=True)

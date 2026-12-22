@@ -1,33 +1,11 @@
 ﻿/* ReefVision clarity overhaul */
 
-:root {
-  --rv-bg: #06171c;
-  --rv-bg-raised: #0a2228;
-  --rv-panel: rgba(7, 34, 40, 0.94);
-  --rv-panel-soft: rgba(12, 47, 54, 0.72);
-  --rv-border: rgba(182, 238, 228, 0.14);
-  --rv-border-strong: rgba(114, 219, 201, 0.42);
-  --rv-accent: #72dbc9;
-  --rv-accent-strong: #80ddce;
-  --rv-text: #eaf8f5;
-  --rv-muted: #9dbdb8;
-  --rv-muted-strong: #bad7d2;
-  --rv-radius: 12px;
-  --rv-shadow: 0 18px 55px rgba(0, 0, 0, 0.22);
-}
-
 body {
   background: var(--rv-bg);
 }
 
 .app-shell {
-  background:
-    radial-gradient(
-      circle at 88% -5%,
-      rgba(42, 157, 143, 0.16),
-      transparent 32rem
-    ),
-    linear-gradient(145deg, #06171c 0%, #08242a 54%, #0a2d34 100%);
+  background: var(--rv-bg);
 }
 
 .topbar {
@@ -112,9 +90,9 @@ body {
 }
 
 button {
-  min-height: 38px;
-  border-radius: 8px;
-  padding: 0.58rem 0.82rem;
+  min-height: var(--rv-control-height);
+  border-radius: var(--rv-radius);
+  padding: 0.42rem 0.7rem;
   transition:
     background 140ms ease,
     border-color 140ms ease,
@@ -124,15 +102,14 @@ button {
 
 button:hover:not(:disabled) {
   filter: none;
-  transform: translateY(-1px);
-  box-shadow: 0 7px 20px rgba(0, 0, 0, 0.16);
+  transform: none;
 }
 
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
 select:focus-visible {
-  outline: 3px solid rgba(114, 219, 201, 0.3);
+  outline: 2px solid var(--rv-focus);
   outline-offset: 2px;
   border-color: var(--rv-accent);
 }
@@ -602,6 +579,10 @@ select:hover {
 }
 
 /* Prompt 2: gallery and annotation workspace */
+.gallery-panel > .rv-workspace-content {
+  container: gallery / inline-size;
+}
+
 .gallery-panel .rv-page-header {
   padding-bottom: var(--rv-space-4);
   border-bottom: 1px solid var(--rv-border);
@@ -619,6 +600,12 @@ select:hover {
   border: 1px solid var(--rv-border);
   border-radius: var(--rv-radius-md);
   background: var(--rv-panel-soft);
+}
+
+@container gallery (max-width: 58rem) {
+  .gallery-filters {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  }
 }
 
 .gallery-selection-toolbar {
@@ -1232,10 +1219,6 @@ select:hover {
 }
 
 @media (max-width: 75rem) {
-  .gallery-filters {
-    grid-template-columns: repeat(3, minmax(10rem, 1fr));
-  }
-
   .annotation-editor-body {
     grid-template-columns: 4.35rem minmax(0, 1fr) minmax(17rem, 20rem);
   }
@@ -1254,11 +1237,11 @@ select:hover {
     border-left: 0;
   }
 
-  .annotation-canvas-panel {
-    min-height: 56vh;
+  .annotation-inspector-heading {
+    position: static;
   }
 
-  .gallery-filters {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .annotation-canvas-panel {
+    min-height: 56vh;
   }
 }

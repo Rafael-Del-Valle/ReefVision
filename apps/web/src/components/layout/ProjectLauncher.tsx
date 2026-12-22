@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 
 import type { ProjectSummary } from "../../api/client";
+import { ErrorState } from "../ui/AsyncState";
 import { StatusBadge } from "../ui/StatusBadge";
 
 const PINNED_PROJECTS_KEY = "reefvision.ui.pinned-projects.v1";
@@ -32,9 +33,12 @@ function formatUpdatedAt(value: string): string {
 export function ProjectLauncher({
   projects,
   version,
+  offerGuide = true,
   serviceState,
+  libraryStatus,
+  libraryError,
+  onRetryLibrary,
   onCreateProject,
-  onQuickStart,
   onOpenProject,
   onImportPackage,
   onOpenSystem,
@@ -43,14 +47,18 @@ export function ProjectLauncher({
   projects: ProjectSummary[];
   version: string;
   serviceState: "pending" | "ready" | "unavailable";
+  libraryStatus: "pending" | "success" | "error";
+  libraryError?: Error | null;
+  onRetryLibrary: () => void;
   onCreateProject: () => void;
-  onQuickStart: (template: "blank") => void;
+  offerGuide?: boolean;
   onOpenProject: (projectId: string) => void;
   onImportPackage: () => void;
   onOpenSystem: () => void;
   onOpenOnboarding: () => void;
 }) {
   const [pinnedIds, setPinnedIds] = useState<string[]>(readPinnedProjects);
+  const [projectSearch, setProjectSearch] = useState("");
 
   const recentProjects = useMemo(
     () =>
@@ -84,18 +92,19 @@ export function ProjectLauncher({
           ),
         ]
       : recentProjects;
+  const search = projectSearch.trim().toLocaleLowerCase();
+  const displayedProjects = search
+    ? projectCollection.filter((project) =>
+        project.name.toLocaleLowerCase().includes(search),
+      )
+    : projectCollection.slice(0, 12);
 
   return (
     <section className="rv-launcher" aria-label="ReefVision project launcher">
       <header className="rv-launcher-hero">
         <div className="rv-launcher-copy">
-          <p className="eyebrow">Scientist workspace</p>
-          <h2>Turn imagery into reviewable scientific evidence.</h2>
-          <p>
-            Start or reopen a local ReefVision project, then move between
-            annotation, model inference, pose tracking, measurements, review,
-            and reproducible exports without leaving the project workspace.
-          </p>
+          <h2>Research projects</h2>
+          <p>Open a local study or create a project for a new collection.</p>
           <div className="rv-launcher-actions">
             <button type="button" onClick={onCreateProject}>
               New project
@@ -108,13 +117,15 @@ export function ProjectLauncher({
             >
               Import project
             </button>
-            <button
-              type="button"
-              className="secondary"
-              onClick={onOpenOnboarding}
-            >
-              Quick start guide
-            </button>
+            {offerGuide && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={onOpenOnboarding}
+              >
+                Quick start guide
+              </button>
+            )}
           </div>
         </div>
 
@@ -155,7 +166,9 @@ export function ProjectLauncher({
             </div>
             <div>
               <dt>Projects</dt>
-              <dd>{projects.length}</dd>
+              <dd>
+                {projects.length || (libraryStatus === "success" ? 0 : "—")}
+              </dd>
             </div>
             <div>
               <dt>Execution</dt>
@@ -177,14 +190,29 @@ export function ProjectLauncher({
               : "Recent projects"}
           </h3>
         </div>
-        <span>
-          {projects.length} local project{projects.length === 1 ? "" : "s"}
-        </span>
+        {projects.length > 0 && (
+          <label className="rv-project-search">
+            Find projects
+            <input
+              type="search"
+              value={projectSearch}
+              onChange={(event) => setProjectSearch(event.target.value)}
+            />
+          </label>
+        )}
       </div>
 
-      {projectCollection.length > 0 ? (
+      {libraryStatus === "error" && (
+        <ErrorState
+          title="Could not load the project library"
+          message="Check the local service in System status, then retry."
+          error={libraryError ?? undefined}
+          onRetry={onRetryLibrary}
+        />
+      )}
+      {displayedProjects.length > 0 ? (
         <div className="rv-project-launcher-grid">
-          {projectCollection.slice(0, 12).map((project) => {
+          {displayedProjects.map((project) => {
             const pinned = pinnedIds.includes(project.id);
             return (
               <article className="rv-project-launcher-card" key={project.id}>
@@ -221,6 +249,12 @@ export function ProjectLauncher({
             );
           })}
         </div>
+      ) : libraryStatus === "pending" ? (
+        <p role="status">Loading projects…</p>
+      ) : libraryStatus === "error" ? null : search ? (
+        <p role="status" className="annotation-helper">
+          No projects match your search.
+        </p>
       ) : (
         <div className="rv-launcher-empty">
           <span className="rv-empty-glyph" aria-hidden="true">
@@ -238,59 +272,6 @@ export function ProjectLauncher({
           </button>
         </div>
       )}
-
-      <div className="rv-launcher-lower-grid">
-        <section className="rv-launcher-panel">
-          <div className="rv-launcher-section-heading">
-            <div>
-              <p className="eyebrow">Quick start</p>
-              <h3>Start with the right scientific workspace</h3>
-            </div>
-          </div>
-          <div className="rv-quick-start-grid">
-            <button type="button" onClick={() => onQuickStart("blank")}>
-              <span>01</span>
-              <strong>General image analysis</strong>
-              <small>
-                Empty class list for detection, segmentation, measurements,
-                classification, or custom scientific annotation.
-              </small>
-            </button>
-            <button type="button" onClick={() => onQuickStart("blank")}>
-              <span>02</span>
-              <strong>Video + pose study</strong>
-              <small>
-                Empty class list ready for video tracking, repeated landmarks,
-                behavior workflows, and custom taxonomies.
-              </small>
-            </button>
-            <button type="button" onClick={onImportPackage}>
-              <span>03</span>
-              <strong>Import existing project</strong>
-              <small>
-                Receive a portable ReefVision project from another computer or
-                collaborator.
-              </small>
-            </button>
-          </div>
-        </section>
-
-        <section className="rv-launcher-panel rv-whats-new">
-          <p className="eyebrow">What&apos;s new</p>
-          <h3>Scientist Workspace redesign</h3>
-          <p>
-            ReefVision is moving to a persistent project workbench with a
-            compact navigation rail, context inspector, review-first workflows,
-            and saved workspace layouts while preserving the validated
-            scientific backend.
-          </p>
-          <ul>
-            <li>Packaged CPU/CUDA provider validation</li>
-            <li>Pose Active Learning workflow builder</li>
-            <li>Project Exchange and Results Package provenance</li>
-          </ul>
-        </section>
-      </div>
     </section>
   );
 }

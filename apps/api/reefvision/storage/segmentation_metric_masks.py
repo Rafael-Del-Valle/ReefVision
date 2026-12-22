@@ -6,6 +6,7 @@ and disconnected components survive conversion; bounding boxes are never used.
 
 from __future__ import annotations
 
+import re
 from io import BytesIO
 
 from PIL import Image, ImageDraw, UnidentifiedImageError
@@ -16,6 +17,7 @@ from reefvision.domain.segmentation_holdout import _validate_polygon
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_MASK_PIXELS = 100_000_000
 MAX_MASK_PNG_BYTES = 256 * 1024 * 1024
+_NONZERO_RUN = re.compile(rb"[^\x00]+")
 
 
 def _dimensions(width: int, height: int) -> None:
@@ -37,24 +39,23 @@ def binary_mask_to_runs(
     if mask.size != (width, height):
         raise ValueError("Mask pixel dimensions differ from source image")
     try:
-        pixels = mask.convert("L").tobytes()
+        grayscale = mask if mask.mode == "L" else mask.convert("L")
+        bounds = grayscale.getbbox()
+        if bounds is not None and bounds != (0, 0, width, height):
+            grayscale = grayscale.crop(bounds)
+        pixels = grayscale.tobytes() if bounds is not None else b""
     except (OSError, ValueError) as exc:
         raise ValueError("Cannot decode raster mask pixels") from exc
-    spans: list[tuple[int, int, int]] = []
-    for y in range(height):
-        base = y * width
-        start: int | None = None
-        for x in range(width):
-            filled = pixels[base + x] != 0
-            if filled and start is None:
-                start = x
-            elif not filled and start is not None:
-                spans.append((y, start, x))
-                start = None
-        if start is not None:
-            spans.append((y, start, width))
-    if not spans:
+    if bounds is None:
         raise ValueError("Evaluation mask contains no occupied source pixels")
+    # Limit each search to one row so adjacent edge pixels remain distinct runs.
+    left, top, right, bottom = bounds
+    stride = right - left
+    spans: list[tuple[int, int, int]] = []
+    for y in range(top, bottom):
+        base = (y - top) * stride
+        for match in _NONZERO_RUN.finditer(pixels, base, base + stride):
+            spans.append((y, left + match.start() - base, left + match.end() - base))
     return tuple(spans)
 
 
@@ -81,14 +82,19 @@ def polygon_to_runs(
     Coordinates use source-image pixels; the output's row intervals are
     half-open. Polygons and raster masks are not treated as bounding boxes.
     """
-    _dimensions(width, height)
-    _validate_polygon(vertices, width=width, height=height)
+    validate_source_polygon(vertices, width=width, height=height)
     points = [(float(x), float(y)) for x, y in vertices]
     if len(points) > 3 and points[0] == points[-1]:
         points.pop()
     raster = Image.new("L", (width, height), 0)
     ImageDraw.Draw(raster).polygon(points, fill=255)
     return binary_mask_to_runs(raster, width=width, height=height)
+
+
+def validate_source_polygon(vertices: list[list[float]], *, width: int, height: int) -> None:
+    """Check geometry and raster size before persisting a source-image polygon."""
+    _dimensions(width, height)
+    _validate_polygon(vertices, width=width, height=height)
 
 
 def make_scored_mask(

@@ -1,0 +1,11 @@
+ReefVision 2.0.6
+
+Developer and maintainer: Rafael Del Valle
+Copyright (C) 2026 Rafael Del Valle
+Original application software: GNU Affero General Public License v3.0 only
+SPDX-License-Identifier: AGPL-3.0-only
+Source repository: https://github.com/Rafael-Del-Valle/ReefVision
+
+This program is distributed without any warranty. See LICENSE for details.
+Third-party components and assets retain their respective terms and attribution.
+See THIRD-PARTY-NOTICES.md and the accompanying notice files.

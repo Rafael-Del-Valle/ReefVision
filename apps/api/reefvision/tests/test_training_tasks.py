@@ -87,8 +87,9 @@ def test_instance_segmentation_blocks_raster_only_dataset() -> None:
             "metrics may be unavailable"
         ),
         (
-            "1 raster mask(s) will be excluded from YOLO polygon-segmentation "
-            "training; use semantic-mask training or convert them to polygons"
+            "1 raster mask(s) require conversion to single polygons for YOLO. "
+            "Holes or separate regions block export. Polygon boundaries may change. "
+            "Keep the original masks for measurement."
         ),
     ]
 
@@ -114,8 +115,9 @@ def test_instance_segmentation_warns_without_validation_polygons_and_for_rasters
             "metrics may be unavailable"
         ),
         (
-            "1 raster mask(s) will be excluded from YOLO polygon-segmentation "
-            "training; use semantic-mask training or convert them to polygons"
+            "1 raster mask(s) require conversion to single polygons for YOLO. "
+            "Holes or separate regions block export. Polygon boundaries may change. "
+            "Keep the original masks for measurement."
         ),
     ]
 

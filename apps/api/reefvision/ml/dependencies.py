@@ -15,7 +15,15 @@ from reefvision.config import Settings
 from reefvision.domain.errors import ValidationError
 from reefvision.snapshot_cache import CachedSnapshot, get_cached_snapshot
 
-PROVIDER_REQUIREMENTS_FILE = "requirements/providers-windows-cu121-py312.txt"
+# The self-contained preview has two independently pinned, user-installed environments.
+_private_runtime = Path(sys.executable).resolve().parent
+_cpu_preview = (
+    _private_runtime.name.lower() == "cpu"
+    and (_private_runtime.parent / "cpu.json").is_file()
+    and Path(__file__).resolve().is_relative_to(_private_runtime.parent / "app")
+)
+_torch_build = "cpu" if _cpu_preview else "cu126"
+PROVIDER_REQUIREMENTS_FILE = f"requirements/providers-windows-{_torch_build}-py312.txt"
 TESTED_PROVIDER_PYTHON = "3.12.x"
 TESTED_PROVIDER_PLATFORM = "Windows AMD64"
 DEFAULT_PROVIDER_RUNTIME_DIRNAME = "provider-runtime"
@@ -89,7 +97,7 @@ IMPLEMENTED_PROVIDER_SPECS: tuple[ProviderRuntimeSpec, ...] = (
         display_name="Ultralytics detector",
         purpose="detector",
         provider_version="8.3.228",
-        tested_cuda="12.1",
+        tested_cuda=None if _cpu_preview else "12.6",
         packages=(
             ProviderPackageRequirement("numpy", "2.2.6"),
             ProviderPackageRequirement("matplotlib", "3.10.7"),
@@ -98,13 +106,13 @@ IMPLEMENTED_PROVIDER_SPECS: tuple[ProviderRuntimeSpec, ...] = (
                 "4.12.0.88",
                 import_name="cv2",
             ),
-            ProviderPackageRequirement("pillow", "12.0.0", import_name="PIL"),
+            ProviderPackageRequirement("pillow", "13.0.0", import_name="PIL"),
             ProviderPackageRequirement("pyyaml", "6.0.3", import_name="yaml"),
-            ProviderPackageRequirement("requests", "2.32.5"),
+            ProviderPackageRequirement("requests", "2.34.2"),
             ProviderPackageRequirement("scipy", "1.16.3"),
             ProviderPackageRequirement("lap", "0.5.13"),
-            ProviderPackageRequirement("torch", "2.5.1+cu121"),
-            ProviderPackageRequirement("torchvision", "0.20.1+cu121"),
+            ProviderPackageRequirement("torch", f"2.14.1+{_torch_build}"),
+            ProviderPackageRequirement("torchvision", f"0.29.1+{_torch_build}"),
             ProviderPackageRequirement("psutil", "7.1.3"),
             ProviderPackageRequirement("polars", "1.35.2"),
             ProviderPackageRequirement("pandas", "2.3.3"),
@@ -118,7 +126,7 @@ IMPLEMENTED_PROVIDER_SPECS: tuple[ProviderRuntimeSpec, ...] = (
         display_name="Segment Anything assist",
         purpose="assist",
         provider_version="1.0",
-        tested_cuda="12.1",
+        tested_cuda=None if _cpu_preview else "12.6",
         packages=(
             ProviderPackageRequirement("numpy", "2.2.6"),
             ProviderPackageRequirement(
@@ -126,8 +134,8 @@ IMPLEMENTED_PROVIDER_SPECS: tuple[ProviderRuntimeSpec, ...] = (
                 "4.12.0.88",
                 import_name="cv2",
             ),
-            ProviderPackageRequirement("torch", "2.5.1+cu121"),
-            ProviderPackageRequirement("torchvision", "0.20.1+cu121"),
+            ProviderPackageRequirement("torch", f"2.14.1+{_torch_build}"),
+            ProviderPackageRequirement("torchvision", f"0.29.1+{_torch_build}"),
             ProviderPackageRequirement(
                 "segment-anything",
                 "1.0",

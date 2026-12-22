@@ -1,6 +1,6 @@
+import { mountBuiltApp } from "./mountBuiltApp";
+import { openProjectTool } from "./workspaceNavigation";
 import { expect, test } from "@playwright/test";
-import { readFile, readdir } from "node:fs/promises";
-import path from "node:path";
 
 const pngBytes = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WHdCkUAAAAASUVORK5CYII=",
@@ -108,39 +108,6 @@ type SessionState = {
   next_image_id: string | null;
 };
 
-async function mountBuiltApp(page: Parameters<typeof test>[0]["page"]) {
-  const assetDirectory = path.resolve("dist/assets");
-  const assets = await readdir(assetDirectory);
-  const scriptName = assets.find(
-    (name) => name.startsWith("index-") && name.endsWith(".js"),
-  );
-  const styleName = assets.find((name) => name.endsWith(".css"));
-  if (!scriptName || !styleName)
-    throw new Error("Vite build assets are missing");
-  const [script, style] = await Promise.all([
-    readFile(path.join(assetDirectory, scriptName), "utf8"),
-    readFile(path.join(assetDirectory, styleName), "utf8"),
-  ]);
-  await page.route("http://127.0.0.1:8000/", async (route) => {
-    await route.fulfill({
-      contentType: "text/html",
-      body: '<main id="root"></main>',
-    });
-  });
-  await page.goto("http://127.0.0.1:8000/");
-  const packageMetadata = JSON.parse(
-    await readFile(path.resolve("package.json"), "utf8"),
-  ) as { version: string };
-  await page.evaluate((version) => {
-    window.localStorage.setItem(
-      `reefvision.onboarding.dismissed.${version}`,
-      "true",
-    );
-  }, packageMetadata.version);
-  await page.addStyleTag({ content: style });
-  await page.addScriptTag({ content: script, type: "module" });
-}
-
 function maskCounts(masks: MaskRecord[]) {
   return project.label_classes.map((labelClass) => ({
     label_class_id: labelClass.id,
@@ -220,7 +187,7 @@ test("Milestone 2 polygon and raster edits persist across image navigation and r
     const method = request.method();
 
     if (url.pathname.endsWith("/health")) {
-      await route.fulfill({ json: { status: "ok", version: "1.7.0" } });
+      await route.fulfill({ json: { status: "ok", version: "2.0.0" } });
       return;
     }
     if (url.pathname.endsWith("/project-summaries") && method === "GET") {
@@ -380,7 +347,11 @@ test("Milestone 2 polygon and raster edits persist across image navigation and r
 
   await mountBuiltApp(page);
   await page.getByRole("button", { name: /Milestone 2 Coral Study/ }).click();
-  await page.getByRole("button", { name: "Annotate" }).first().click();
+  await openProjectTool(page, "Media", "Images & annotation");
+  await page
+    .getByRole("button", { name: "Annotate", exact: true })
+    .first()
+    .click();
   await page.getByTestId("open-polygon-tool").click();
   await expect(page.getByTestId("mask-workspace")).toBeVisible();
 
@@ -521,7 +492,11 @@ test("Milestone 2 polygon and raster edits persist across image navigation and r
   await page.goto("about:blank");
   await mountBuiltApp(page);
   await page.getByRole("button", { name: /Milestone 2 Coral Study/ }).click();
-  await page.getByRole("button", { name: "Annotate" }).first().click();
+  await openProjectTool(page, "Media", "Images & annotation");
+  await page
+    .getByRole("button", { name: "Annotate", exact: true })
+    .first()
+    .click();
   await page.getByTestId("open-polygon-tool").click();
   await expect(page.getByTestId("mask-workspace")).toBeVisible();
   await expect(page.locator(`g[data-mask-id="${maskId}"]`)).toHaveCount(1);

@@ -18,6 +18,7 @@ from reefvision.schemas.results_packages import (
 )
 from reefvision.storage.projects import resolve_managed_project_path
 from reefvision.storage.results_packages import build_results_package, verify_results_package
+from reefvision.storage.training_artifacts import readable_artifact_manifest
 
 
 class ResultsPackageService:
@@ -121,7 +122,7 @@ class ResultsPackageService:
 
     def _artifact_sources(self, run: TrainingRun) -> list[tuple[dict[str, Any], Path]]:
         result: list[tuple[dict[str, Any], Path]] = []
-        artifacts = run.artifact_manifest_json.get("artifacts", [])
+        artifacts = readable_artifact_manifest(self.settings, run).get("artifacts", [])
         if isinstance(artifacts, list):
             for artifact in artifacts:
                 if not isinstance(artifact, dict):

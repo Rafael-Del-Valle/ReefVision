@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { getAnnotationSession, type Project } from "../../api/client";
@@ -86,6 +92,34 @@ it("uses endpoint-safe styling for the Brush radius slider", async () => {
   expect(slider).toHaveClass("annotation-range-control");
 });
 
+it("stops painting with a class archived while the brush is open", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <RasterMaskWorkspace
+        project={{ id: "project-1", name: "Reef" } as Project}
+        imageId="image-1"
+        onReturnToMasks={vi.fn()}
+        onReturnToBoxes={vi.fn()}
+        onClose={vi.fn()}
+      />
+    </QueryClientProvider>,
+  );
+  const coral = await screen.findByRole("button", { name: "Coral" });
+  const brush = screen.getByTestId("raster-brush-layer");
+  await waitFor(() => expect(brush).toHaveStyle({ cursor: "crosshair" }));
+  act(() =>
+    client.setQueryData(["annotation-session", "project-1", "image-1"], {
+      ...session,
+      label_classes: [{ ...session.label_classes[0], is_active: false }],
+    }),
+  );
+  await waitFor(() => expect(coral).toBeDisabled());
+  expect(brush).toHaveStyle({ cursor: "not-allowed" });
+});
+
 it("reassigns a selected painted mask class immediately and displays the class color", async () => {
   const mask = {
     id: "mask-1",
@@ -147,6 +181,8 @@ it("reassigns a selected painted mask class immediately and displays the class c
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  const galleryPage = ["images", "project-1", 1, {}, "filename"];
+  queryClient.setQueryData(galleryPage, { items: [session.image] });
   render(
     <QueryClientProvider client={queryClient}>
       <RasterMaskWorkspace
@@ -177,6 +213,7 @@ it("reassigns a selected painted mask class immediately and displays the class c
   expect(screen.getByTestId("raster-skeleton-panel")).toHaveTextContent(
     "mask-1:raster_mask",
   );
+  expect(queryClient.getQueryState(galleryPage)?.isInvalidated).toBe(true);
 });
 
 it("copies and duplicates a selected raster mask as an unverified server record", async () => {

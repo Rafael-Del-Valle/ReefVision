@@ -144,6 +144,7 @@ class TrainingLeakageAuditResponse(BaseModel):
 
 
 class TrainingDatasetSummaryResponse(BaseModel):
+    training_long_edge_median_px: int | None = None
     dataset_version_id: str | None
     dataset_manifest_sha256: str | None
     split_manifest_sha256: str | None
@@ -228,6 +229,7 @@ class TrainingRunResponse(TrainingInitializationResponse):
     id: str
     project_id: str
     draft_id: str | None
+    registered_model_id: str | None = None
     dataset_version_id: str | None
     dataset_manifest_sha256: str
     split_manifest_sha256: str

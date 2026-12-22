@@ -21,17 +21,56 @@ from reefvision.db.models import (
     WorkflowNodeRun,
 )
 from reefvision.domain.errors import ValidationError
+from reefvision.domain.longitudinal_monitoring import analyze_longitudinal
+from reefvision.domain.model_agreement import compare_paired_counts
 from reefvision.jobs.classification_inference import process_classification_inference_job
 from reefvision.jobs.inference import process_inference_job
 from reefvision.jobs.video_tracking import process_video_tracking_job
 from reefvision.services.mask_measurements import MaskMeasurementService
+from reefvision.services.model_runtime import workflow_runtime_settings
+from reefvision.services.workflow_acquisition_quality import execute_acquisition_quality
+from reefvision.services.workflow_acquisition_source import (
+    execute_acquisition_replay,
+    execute_acquisition_source,
+)
+from reefvision.services.workflow_bioacoustics import execute_audio_report
+from reefvision.services.workflow_coral_growth import execute_coral_growth
+from reefvision.services.workflow_coral_skeleton import execute_coral_skeleton
 from reefvision.services.workflow_depth import create_depth_map_artifacts
+from reefvision.services.workflow_domain_shift_v18 import execute_domain_shift
+from reefvision.services.workflow_ecology_analysis import execute_verified_ecology_analysis
+from reefvision.services.workflow_ecology_event_summary import execute_event_summary
+from reefvision.services.workflow_field_capture import execute_field_capture_reconcile
+from reefvision.services.workflow_image_adjustment_v18 import (
+    adjusted_workflow_binding,
+    execute_underwater_adjustment,
+)
+from reefvision.services.workflow_monitoring import execute_monitoring_assessment
+from reefvision.services.workflow_monitoring_summary import execute_monitoring_summary
+from reefvision.services.workflow_multispectral import execute_multispectral
+from reefvision.services.workflow_paired_growth_contrast import execute_paired_growth_contrast
+from reefvision.services.workflow_paired_models_v15 import execute_paired_models
+from reefvision.services.workflow_plugins import (
+    MEASUREMENT_REVIEW,
+    execute_plugin_measurement,
+    measurement_review_context,
+)
+from reefvision.services.workflow_plugins import NODE as PLUGIN_MEASUREMENT
 from reefvision.services.workflow_prompt_assist import create_prompt_assist_mask_proposals
+from reefvision.services.workflow_reproducibility_v15 import execute_reproducibility
+from reefvision.services.workflow_research_reports import execute_research_report
 from reefvision.services.workflow_review import WorkflowReviewRequired
+from reefvision.services.workflow_review_queue import create_review_queue_workflow_artifact
+from reefvision.services.workflow_schedule_receipt import execute_schedule_receipt
+from reefvision.services.workflow_study_design import execute_reviewed_study_design
+from reefvision.services.workflow_taxonomy import execute_detectability
 from reefvision.services.workflow_vlm import VlmClassDefinition, run_vlm_detection
 from reefvision.storage.projects import resolve_managed_project_path
 
 RUNTIME_ADAPTER_NODE_TYPES = {
+    MEASUREMENT_REVIEW,
+    PLUGIN_MEASUREMENT,
+    "underwater_adjustment",
     "segmentation_inference",
     "classification_inference",
     "vlm_detection",
@@ -42,6 +81,34 @@ RUNTIME_ADAPTER_NODE_TYPES = {
     "relative_depth_estimation",
     "mask_measurements",
     "video_tracking",
+    "ecology_longitudinal_analysis",
+    "ecology_identity_registry_source",
+    "ecology_connected_branch_preview",
+    "ecology_coral_skeleton",
+    "ecology_coral_growth",
+    "ecology_verified_analysis",
+    "paired_growth_contrast",
+    "reviewed_study_design",
+    "paired_model_comparison",
+    "domain_shift_report",
+    "research_reproducibility_package",
+    "ecology_event_summary",
+    "research_publication_figure",
+    "image_acquisition_quality",
+    "field_capture_reconcile",
+    "acquisition_source_capture",
+    "acquisition_capture_replay",
+    "monitoring_assessment",
+    "monitoring_project_summary",
+    "detectability_assessment",
+    "workflow_schedule_receipt",
+    "bioacoustic_report",
+    "multispectral_index",
+    "ecology_measurement_csv_export",
+    "ecology_population_csv_export",
+    "ecology_paired_count_comparison",
+    "ecology_paired_count_csv_export",
+    "qc_review_queue",
 }
 
 
@@ -91,7 +158,8 @@ def _segmentation_inference(
     parameters: dict[str, Any],
     inputs: dict[str, list[WorkflowArtifact]],
 ) -> list[dict[str, Any]]:
-    image_payload = _single_payload(inputs, "images")
+    image_artifact = _single_artifact(inputs, "images")
+    image_payload = image_artifact.payload_json
     model_payload = _single_payload(inputs, "model")
     if image_payload.get("project_id") != project_id:
         raise ValidationError("Segmentation inference received a foreign image collection")
@@ -120,6 +188,10 @@ def _segmentation_inference(
                 "iou_threshold": float(parameters.get("iou", 0.5)),
                 "device": str(parameters.get("device", "auto")),
                 "model_task": model.task,
+                **workflow_runtime_settings(model_payload),
+                **adjusted_workflow_binding(
+                    session, settings, project_id, image_ids, image_artifact, model
+                ),
                 "created_by_workflow": True,
             },
             result_json={"stage": "queued", "created_by_workflow": True},
@@ -442,9 +514,14 @@ def _review_gate(
     if payload.get("project_id") != project_id:
         raise ValidationError("Human Review received artifacts from another project")
     node_run = _current_review_node(session, source, node_type)
+    records = (
+        measurement_review_context(session, project_id, [source])
+        if node_type == MEASUREMENT_REVIEW
+        else {}
+    )
     approval = dict((node_run.result_json or {}).get("review_approval") or {})
     if not approval:
-        item_count = int(payload.get("count", 0) or 0)
+        item_count = len(records["record_ids"]) if records else int(payload.get("count", 0) or 0)
         raise WorkflowReviewRequired(
             f"{node_run.node_id} is waiting for human review",
             details={
@@ -464,7 +541,9 @@ def _review_gate(
         "source_data_type": source.data_type,
         "review_approval": approval,
     }
-    if source.data_type in {"detection_proposals", "mask_proposals"}:
+    if node_type == MEASUREMENT_REVIEW:
+        reviewed_payload.update(records)
+    elif source.data_type in {"detection_proposals", "mask_proposals"}:
         proposal_ids = [str(value) for value in payload.get("proposal_ids", [])]
         proposals = list(
             session.scalars(
@@ -553,6 +632,24 @@ def _review_gate(
             "payload": reviewed_payload,
         }
     ]
+
+
+def _measurement_review_gate(
+    session: Session,
+    settings: Settings,
+    project_id: str,
+    parameters: dict[str, Any],
+    inputs: dict[str, list[WorkflowArtifact]],
+) -> list[dict[str, Any]]:
+    return _review_gate(
+        session,
+        project_id,
+        inputs,
+        node_type=MEASUREMENT_REVIEW,
+        input_port="measurement",
+        output_port="reviewed",
+        output_type="scientific_record_collection",
+    )
 
 
 def _detection_review_gate(
@@ -739,6 +836,7 @@ def _video_tracking(
                 "iou": float(parameters.get("iou", 0.5)),
                 "minimum_track_frames": int(parameters.get("minimum_track_frames", 2)),
                 "device": str(parameters.get("device", "auto")),
+                **workflow_runtime_settings(model_payload, video=True),
                 "created_by_workflow": True,
             },
             result_json={"stage": "queued", "created_by_workflow": True},
@@ -789,7 +887,323 @@ def _video_tracking(
     ]
 
 
+def _ecology_connected_branch_preview(
+    session: Session,
+    settings: Settings,
+    project_id: str,
+    parameters: dict[str, Any],
+    inputs: dict[str, list[WorkflowArtifact]],
+) -> list[dict[str, Any]]:
+    from reefvision.schemas.connected_branch_editing import ConnectedBranchPreviewRequest
+    from reefvision.services.connected_branch_preview import preview_saved_branch_addition
+
+    runtime_keys = {"__workflow_run_id", "__workflow_node_run_id"}
+    allowed = runtime_keys | {"analysis_id", "edit_id", "points"}
+    if set(parameters) - allowed:
+        raise ValidationError("Connected branch preview has unsupported parameters")
+    project = _single_payload(inputs, "project")
+    if project.get("project_id") != project_id:
+        raise ValidationError("Connected branch preview requires the current project source")
+    analysis_id = parameters.get("analysis_id")
+    if not isinstance(analysis_id, str) or not analysis_id:
+        raise ValidationError("Connected branch preview requires a saved analysis ID")
+    request = ConnectedBranchPreviewRequest.model_validate(
+        {"edit_id": parameters.get("edit_id"), "points": parameters.get("points")}
+    )
+    preview = preview_saved_branch_addition(session, settings, analysis_id, request)
+    image = session.get(ImageAsset, preview.image_id)
+    if image is None or image.project_id != project_id:
+        raise ValidationError("Connected branch preview source belongs to another project")
+    return [
+        {
+            "port_id": "preview",
+            "data_type": "connected_branch_preview",
+            "payload": {"project_id": project_id, **preview.model_dump(mode="json")},
+        }
+    ]
+
+
+def _ecology_identity_registry_source(
+    session: Session,
+    settings: Settings,
+    project_id: str,
+    parameters: dict[str, Any],
+    inputs: dict[str, list[WorkflowArtifact]],
+) -> list[dict[str, Any]]:
+    from reefvision.services.ecology_identity import EcologyIdentityService
+    from reefvision.services.ecology_measurement_candidates import (
+        EcologyMeasurementCandidateService,
+    )
+
+    del settings
+    # The workflow executor injects these two run-trace identifiers into every
+    # runtime adapter. They are not scientist-configurable node parameters.
+    runtime_keys = {"__workflow_run_id", "__workflow_node_run_id"}
+    if set(parameters) - runtime_keys:
+        raise ValidationError("Ecological identity registry source accepts no parameters")
+    project = _single_payload(inputs, "project")
+    if project.get("project_id") != project_id:
+        raise ValidationError("Identity registry requires the current project source")
+    snapshot = EcologyIdentityService(session).registry(project_id)
+    if not snapshot.identities:
+        raise ValidationError("Register an organism before sourcing an identity registry")
+    measurement = EcologyMeasurementCandidateService(session).candidates(
+        project_id, registry=snapshot
+    )
+    if measurement.candidate_report is None:
+        raise ValidationError("Ecological candidate report was not generated")
+    return [
+        {
+            "port_id": "registry",
+            "data_type": "ecology_identity_registry",
+            "payload": snapshot.model_dump(mode="json"),
+        },
+        {
+            "port_id": "measurement_candidates",
+            "data_type": "ecology_measurement_candidates",
+            "payload": measurement.model_dump(mode="json"),
+        },
+        {
+            "port_id": "candidate_report",
+            "data_type": "ecology_candidate_report",
+            "payload": measurement.candidate_report.model_dump(mode="json"),
+        },
+    ]
+
+
+def _ecology_measurement_csv_export(
+    session: Session,
+    settings: Settings,
+    project_id: str,
+    parameters: dict[str, Any],
+    inputs: dict[str, list[WorkflowArtifact]],
+) -> list[dict[str, Any]]:
+    from reefvision.schemas.ecology_measurement_candidates import (
+        EcologyMeasurementCandidatesResponse,
+    )
+    from reefvision.services.ecology_candidate_measurements_export import (
+        MEASUREMENT_CSV_SCHEMA_VERSION,
+        four_layer_source_digests_present,
+        render_ecology_measurements_csv,
+    )
+
+    del session, settings
+    runtime_keys = {"__workflow_run_id", "__workflow_node_run_id"}
+    if set(parameters) - runtime_keys:
+        raise ValidationError("Ecological measurement CSV export accepts no parameters")
+    source = EcologyMeasurementCandidatesResponse.model_validate(
+        _single_payload(inputs, "candidates")
+    )
+    if source.project_id != project_id:
+        raise ValidationError("Ecological measurement export requires current project sources")
+    csv_text = render_ecology_measurements_csv(source)
+    fingerprint_rechecked = source.source_fingerprint_contract is not None
+    report = source.candidate_report
+    if report is None:
+        raise ValidationError("Ecological candidate report is missing")
+    return [
+        {
+            "port_id": "csv",
+            "data_type": "ecology_measurement_csv",
+            "payload": {
+                "schema_version": MEASUREMENT_CSV_SCHEMA_VERSION,
+                "project_id": project_id,
+                "source_input_sha256": source.input_sha256,
+                "report_sha256": report.report_sha256,
+                "source_fingerprint_rechecked": fingerprint_rechecked,
+                "source_fingerprint_contract": source.source_fingerprint_contract,
+                "source_registry_history_sha256": source.source_registry_history_sha256,
+                "source_image_evidence_sha256": source.source_image_evidence_sha256,
+                "source_annotation_evidence_sha256": source.source_annotation_evidence_sha256,
+                "source_calibration_evidence_sha256": source.source_calibration_evidence_sha256,
+                "four_layer_source_digests_present": four_layer_source_digests_present(source),
+                "independent_unit_inference_allowed": False,
+                "csv_text": csv_text,
+                "evidence_level": "linked_unverified",
+                "review_gate": "scientist_review_required",
+            },
+        }
+    ]
+
+
+def _ecology_population_csv_export(
+    session: Session,
+    settings: Settings,
+    project_id: str,
+    parameters: dict[str, Any],
+    inputs: dict[str, list[WorkflowArtifact]],
+) -> list[dict[str, Any]]:
+    import hashlib
+
+    from reefvision.schemas.ecology_measurement_candidates import (
+        EcologyMeasurementCandidatesResponse,
+    )
+    from reefvision.services.ecology_population_export import (
+        POPULATION_CSV_SCHEMA_VERSION,
+        render_ecology_population_csv,
+    )
+
+    del session, settings
+    runtime_keys = {"__workflow_run_id", "__workflow_node_run_id"}
+    if set(parameters) - runtime_keys:
+        raise ValidationError("Ecological population CSV export accepts no parameters")
+    source = EcologyMeasurementCandidatesResponse.model_validate(
+        _single_payload(inputs, "candidates")
+    )
+    if source.project_id != project_id:
+        raise ValidationError("Ecological population export requires current project sources")
+    csv_text = render_ecology_population_csv(source)
+    report = source.candidate_report
+    if report is None:
+        raise ValidationError("Ecological candidate report is missing")
+    return [
+        {
+            "port_id": "csv",
+            "data_type": "ecology_population_csv",
+            "payload": {
+                "schema_version": POPULATION_CSV_SCHEMA_VERSION,
+                "project_id": project_id,
+                "source_input_sha256": source.input_sha256,
+                "report_sha256": report.report_sha256,
+                "source_fingerprint_rechecked": True,
+                "source_fingerprint_contract": source.source_fingerprint_contract,
+                "source_candidate_count": report.candidate_count,
+                "source_declared_experimental_unit_count": (
+                    report.declared_experimental_unit_count
+                ),
+                "independent_unit_inference_allowed": False,
+                "csv_sha256": hashlib.sha256(csv_text.encode("utf-8")).hexdigest(),
+                "csv_text": csv_text,
+                "evidence_level": "linked_unverified",
+                "review_gate": "scientist_review_required",
+            },
+        }
+    ]
+
+
+def _ecology_longitudinal_analysis(
+    session: Session,
+    settings: Settings,
+    project_id: str,
+    parameters: dict[str, Any],
+    inputs: dict[str, list[WorkflowArtifact]],
+) -> list[dict[str, Any]]:
+    from reefvision.schemas.longitudinal_monitoring import LongitudinalAnalysisRequest
+
+    del session, settings
+    project = _single_payload(inputs, "project")
+    if project.get("project_id") != project_id:
+        raise ValidationError("Longitudinal analysis requires the current project source")
+    request = LongitudinalAnalysisRequest.model_validate(
+        {
+            "observations": parameters.get("observations"),
+            "experimental_unit_type": parameters.get("experimental_unit_type"),
+            "expected_organism_ids_by_unit": parameters.get("expected_organism_ids_by_unit"),
+            "expected_sampling_dates_by_unit": parameters.get("expected_sampling_dates_by_unit"),
+        }
+    )
+    analysis = analyze_longitudinal(request)
+    return [
+        {
+            "port_id": "analysis",
+            "data_type": "longitudinal_analysis",
+            "payload": {
+                "schema_version": "longitudinal-analysis-0001",
+                "project_id": project_id,
+                "source_record_ids": [obs.source_record_id for obs in request.observations],
+                **analysis.model_dump(mode="json"),
+            },
+        }
+    ]
+
+
+def _ecology_paired_count_comparison(
+    session: Session,
+    settings: Settings,
+    project_id: str,
+    parameters: dict[str, Any],
+    inputs: dict[str, list[WorkflowArtifact]],
+) -> list[dict[str, Any]]:
+    from reefvision.schemas.model_agreement import PairedCountComparisonRequest
+
+    del session, settings
+    project = _single_payload(inputs, "project")
+    if project.get("project_id") != project_id:
+        raise ValidationError("Paired count comparison requires the current project source")
+    request = PairedCountComparisonRequest.model_validate(
+        {
+            "pairs": parameters.get("pairs"),
+            "reference_kind": parameters.get("reference_kind"),
+            "experimental_unit_type": parameters.get("experimental_unit_type"),
+        }
+    )
+    comparison = compare_paired_counts(request)
+    return [
+        {
+            "port_id": "comparison",
+            "data_type": "paired_count_comparison",
+            "payload": {
+                "schema_version": "paired-count-comparison-0001",
+                "project_id": project_id,
+                "reference_source_record_ids": [
+                    pair.reference_source_record_id for pair in request.pairs
+                ],
+                "model_source_record_ids": [pair.model_source_record_id for pair in request.pairs],
+                **comparison.model_dump(mode="json"),
+            },
+        }
+    ]
+
+
+def _ecology_paired_count_csv_export(
+    session: Session,
+    settings: Settings,
+    project_id: str,
+    parameters: dict[str, Any],
+    inputs: dict[str, list[WorkflowArtifact]],
+) -> list[dict[str, Any]]:
+    """Recheck a saved comparison and persist an unverified CSV artifact."""
+    import hashlib
+
+    from reefvision.schemas.model_agreement import PairedCountComparisonResponse
+    from reefvision.services.ecology_paired_count_export import (
+        PAIRED_COUNT_CSV_SCHEMA_VERSION,
+        render_paired_count_csv,
+    )
+
+    del session, settings
+    runtime_keys = {"__workflow_run_id", "__workflow_node_run_id"}
+    if set(parameters) - runtime_keys:
+        raise ValidationError("Paired count CSV export accepts no parameters")
+    payload = _single_payload(inputs, "comparison")
+    if payload.get("project_id") != project_id:
+        raise ValidationError("Paired count CSV export requires current project sources")
+    comparison = PairedCountComparisonResponse.model_validate(payload)
+    csv_text = render_paired_count_csv(comparison)
+    return [
+        {
+            "port_id": "csv",
+            "data_type": "paired_count_comparison_csv",
+            "payload": {
+                "schema_version": PAIRED_COUNT_CSV_SCHEMA_VERSION,
+                "project_id": project_id,
+                "source_input_sha256": (comparison.analysis_provenance.canonical_input_sha256),
+                "source_record_ids": comparison.analysis_provenance.source_record_ids,
+                "algorithm_version": comparison.analysis_provenance.algorithm_version,
+                "csv_sha256": hashlib.sha256(csv_text.encode("utf-8")).hexdigest(),
+                "csv_text": csv_text,
+                "evidence_level": "caller_supplied_unverified",
+                "review_status": "requires_source_verification",
+                "independent_unit_inference_allowed": False,
+            },
+        }
+    ]
+
+
 _ADAPTERS = {
+    MEASUREMENT_REVIEW: _measurement_review_gate,
+    PLUGIN_MEASUREMENT: execute_plugin_measurement,
+    "underwater_adjustment": execute_underwater_adjustment,
     "segmentation_inference": _segmentation_inference,
     "classification_inference": _classification_inference,
     "vlm_detection": _vlm_detection,
@@ -800,6 +1214,34 @@ _ADAPTERS = {
     "relative_depth_estimation": _relative_depth_estimation,
     "mask_measurements": _mask_measurements,
     "video_tracking": _video_tracking,
+    "ecology_longitudinal_analysis": _ecology_longitudinal_analysis,
+    "ecology_identity_registry_source": _ecology_identity_registry_source,
+    "ecology_connected_branch_preview": _ecology_connected_branch_preview,
+    "ecology_coral_growth": execute_coral_growth,
+    "ecology_coral_skeleton": execute_coral_skeleton,
+    "ecology_verified_analysis": execute_verified_ecology_analysis,
+    "paired_growth_contrast": execute_paired_growth_contrast,
+    "reviewed_study_design": execute_reviewed_study_design,
+    "paired_model_comparison": execute_paired_models,
+    "domain_shift_report": execute_domain_shift,
+    "research_reproducibility_package": execute_reproducibility,
+    "field_capture_reconcile": execute_field_capture_reconcile,
+    "acquisition_source_capture": execute_acquisition_source,
+    "acquisition_capture_replay": execute_acquisition_replay,
+    "monitoring_assessment": execute_monitoring_assessment,
+    "monitoring_project_summary": execute_monitoring_summary,
+    "detectability_assessment": execute_detectability,
+    "workflow_schedule_receipt": execute_schedule_receipt,
+    "bioacoustic_report": execute_audio_report,
+    "multispectral_index": execute_multispectral,
+    "ecology_event_summary": execute_event_summary,
+    "research_publication_figure": execute_research_report,
+    "image_acquisition_quality": execute_acquisition_quality,
+    "ecology_measurement_csv_export": _ecology_measurement_csv_export,
+    "ecology_population_csv_export": _ecology_population_csv_export,
+    "ecology_paired_count_comparison": _ecology_paired_count_comparison,
+    "ecology_paired_count_csv_export": _ecology_paired_count_csv_export,
+    "qc_review_queue": create_review_queue_workflow_artifact,
 }
 
 

@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from reefvision.schemas.study_progress import StudyPreferences
+
 HEX_COLOR_PATTERN = r"^#[0-9A-Fa-f]{6}$"
 
 
@@ -29,6 +31,7 @@ class LabelClassResponse(BaseModel):
 
 
 class ProjectCreate(BaseModel):
+    study_preferences: StudyPreferences | None = None
     name: str = Field(min_length=1, max_length=200)
     slug: str | None = Field(default=None, min_length=1, max_length=220)
     description: str | None = Field(default=None, max_length=5000)
@@ -46,6 +49,10 @@ class ProjectCreate(BaseModel):
 
     @model_validator(mode="after")
     def explicit_georeference_datum_requires_evidence(self) -> ProjectCreate:
+        if self.study_preferences and (
+            self.study_preferences.model_id or self.study_preferences.dataset_id
+        ):
+            raise ValueError("Choose existing records after creating the project")
         if (
             "georeference_height_offset_m" in self.model_fields_set
             and not self.georeference_height_evidence
@@ -57,6 +64,7 @@ class ProjectCreate(BaseModel):
 
 
 class ProjectUpdate(BaseModel):
+    study_preferences: StudyPreferences | None = None
     name: str | None = Field(default=None, min_length=1, max_length=200)
     slug: str | None = Field(default=None, min_length=1, max_length=220)
     description: str | None = Field(default=None, max_length=5000)
@@ -83,6 +91,7 @@ class ProjectUpdate(BaseModel):
 
 class ProjectResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+    study_preferences: StudyPreferences | None = None
 
     id: str
     name: str
@@ -96,6 +105,29 @@ class ProjectResponse(BaseModel):
     updated_at: datetime
     archived_at: datetime | None
     label_classes: list[LabelClassResponse] = []
+
+
+class OverviewObservation(BaseModel):
+    variable: str
+    value: float
+    unit: str
+    source_kind: str
+    qc: str
+
+
+class ProjectOverviewResponse(BaseModel):
+    recent_observation: OverviewObservation | None
+    latest_round_kind: str | None
+    image_status_counts: dict[str, int]
+    dataset_versions: int
+    active_image_models: list[str]
+    registered_models: int
+    videos: int
+    scientific_records: int
+    open_issues: int
+    latest_round: str | None
+    latest_round_status: str | None
+    latest_round_samples: int | None
 
 
 class ProjectSummaryResponse(BaseModel):
@@ -133,6 +165,8 @@ class LabelClassCreate(BaseModel):
 
 
 class LabelClassUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     display_order: int | None = Field(default=None, ge=0)
     name: str | None = Field(default=None, min_length=1, max_length=200)
     scientific_name: str | None = Field(default=None, max_length=200)
@@ -161,6 +195,7 @@ class LabelClassUsageResponse(BaseModel):
     class_id: str
     project_id: str
     class_name: str
+    reference_fingerprint: str
     is_active: bool
     archived_at: datetime | None
     total_references: int
@@ -172,8 +207,25 @@ class LabelClassUsageResponse(BaseModel):
     counts: list[LabelClassUsageCountResponse]
 
 
+class LabelClassMergeTargetIdentity(BaseModel):
+    """Reviewed biological identity for class merge approval, excluding cosmetic styling."""
+
+    name: str
+    class_index: int
+    scientific_name: str | None
+    state_name: str | None
+
+
 class LabelClassMergeRequest(BaseModel):
     target_class_id: str = Field(min_length=1, max_length=36)
+    # The current desktop supplies the reviewed counts and exact reference fingerprint.
+    expected_usage_counts: dict[str, int] | None = None
+    # Optional for legacy callers; the reviewed GUI supplies the identity-set hash.
+    expected_usage_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    # Optional for legacy clients; the GUI binds approval to target semantics.
+    expected_target_identity: LabelClassMergeTargetIdentity | None = None
+    # Optional for legacy clients; GUI approval also binds source semantics.
+    expected_source_identity: LabelClassMergeTargetIdentity | None = None
 
 
 class LabelClassMergeCountResponse(BaseModel):

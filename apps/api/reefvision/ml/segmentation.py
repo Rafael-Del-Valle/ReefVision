@@ -18,6 +18,7 @@ from reefvision.ml.providers import (
     ensure_finite_box,
     require_local_checkpoint_path,
     resolve_torch_device,
+    ultralytics_inference_device,
 )
 
 
@@ -86,7 +87,7 @@ class UltralyticsSegmentationProvider:
             str(image_path),
             conf=settings.confidence_threshold,
             iou=settings.iou_threshold,
-            device=resolve_torch_device(settings.device),
+            device=ultralytics_inference_device(settings.device),
             verbose=False,
         )
         predictions: list[SegmentationPrediction] = []

@@ -25,14 +25,31 @@ function metricLabel(key: string): string {
   return key.replaceAll("/", " ").replaceAll("_", " ");
 }
 
+export function trainingRegistrationLabel(task: TrainingRun["task"]): string {
+  switch (task) {
+    case "detect":
+      return "Register best detector";
+    case "pose":
+      return "Register best pose model";
+    case "segment":
+      return "Register best segmenter";
+    case "semantic_segment":
+      return "Register best semantic segmenter";
+    default:
+      return "Register best model";
+  }
+}
+
 function preferredMetric(run: TrainingRun): [string, number[]] | null {
   const entries = Object.entries(history(run));
   const preferences =
-    run.task === "classify"
-      ? ["metrics/accuracy_top1", "metrics/accuracy_top5", "val/accuracy"]
-      : run.task === "segment"
-        ? ["metrics/mAP50-95(M)", "metrics/mAP50(M)", "metrics/mAP50-95(B)"]
-        : ["metrics/mAP50-95(B)", "metrics/mAP50(B)", "metrics/precision(B)"];
+    run.task === "pose"
+      ? ["selection_loss", "validation_loss", "val/loss", "train_loss"]
+      : run.task === "classify"
+        ? ["metrics/accuracy_top1", "metrics/accuracy_top5", "val/accuracy"]
+        : run.task === "segment"
+          ? ["metrics/mAP50-95(M)", "metrics/mAP50(M)", "metrics/mAP50-95(B)"]
+          : ["metrics/mAP50-95(B)", "metrics/mAP50(B)", "metrics/precision(B)"];
   return (
     preferences
       .map((key) => entries.find(([candidate]) => candidate === key))
@@ -49,7 +66,12 @@ function bestEpoch(
   if (!metric || metric[1].length === 0) return null;
   let bestIndex = 0;
   metric[1].forEach((value, index) => {
-    if (value > metric[1][bestIndex]) bestIndex = index;
+    const minimizes = /loss/i.test(metric[0]);
+    if (
+      (minimizes && value < metric[1][bestIndex]) ||
+      (!minimizes && value > metric[1][bestIndex])
+    )
+      bestIndex = index;
   });
   const epochs = history(run).epoch;
   return {
@@ -57,6 +79,43 @@ function bestEpoch(
     key: metric[0],
     value: metric[1][bestIndex],
   };
+}
+
+// Ultralytics records cumulative seconds in its native results.csv time column.
+function remainingEpochTime(
+  run: TrainingRun,
+  series: Record<string, number[]>,
+) {
+  if (
+    run.provider_id !== "ultralytics" ||
+    !["training", "running"].includes(run.status) ||
+    (run.tuning_config.mode && run.tuning_config.mode !== "disabled")
+  )
+    return null;
+  const epochs = series.epoch;
+  const times = series.time;
+  const remaining = run.progress_total_epochs - run.progress_epoch;
+  if (
+    !epochs ||
+    !times ||
+    times.length !== epochs.length ||
+    epochs.length < 2 ||
+    epochs.at(-1) !== run.progress_epoch ||
+    remaining <= 0
+  )
+    return null;
+  const first = Math.max(0, times.length - 4);
+  for (let i = first + 1; i < times.length; i++) {
+    if (!(times[i] > times[i - 1] && epochs[i] === epochs[i - 1] + 1))
+      return null;
+  }
+  const seconds =
+    ((times[times.length - 1] - times[first]) * remaining) /
+    (times.length - 1 - first);
+  if (!Number.isFinite(seconds)) return null;
+  return seconds < 60
+    ? Math.ceil(seconds) + " s"
+    : Math.ceil(seconds / 60) + " min";
 }
 
 function MetricChart({ label, values }: { label: string; values: number[] }) {
@@ -93,6 +152,8 @@ export function TrainingRunDetail({
   registering,
   onCancel,
   onRegister,
+  onResume,
+  resuming = false,
   onApplyBest,
 }: {
   run: TrainingRun;
@@ -100,6 +161,8 @@ export function TrainingRunDetail({
   registering: boolean;
   onCancel: () => void;
   onRegister: () => void;
+  onResume?: () => void;
+  resuming?: boolean;
   onApplyBest?: (trial: TuningTrial) => void;
 }) {
   const [exportOpen, setExportOpen] = useState(false);
@@ -132,6 +195,11 @@ export function TrainingRunDetail({
     : [];
   const bestCheckpoint = artifacts.find((item) => item.name === "best.pt");
   const lastCheckpoint = artifacts.find((item) => item.name === "last.pt");
+  const resumable =
+    run.provider_id === "reefpose" &&
+    ["failed", "cancelled"].includes(run.status) &&
+    Boolean(run.job_id) &&
+    typeof run.artifact_manifest.resume_checkpoint_path === "string";
   const active = [
     "queued",
     "preflight",
@@ -141,6 +209,7 @@ export function TrainingRunDetail({
     "running",
     "cancel_requested",
   ].includes(run.status);
+  const eta = remainingEpochTime(run, metricHistory);
   const progress =
     run.progress_total_epochs > 0
       ? Math.min(100, (run.progress_epoch / run.progress_total_epochs) * 100)
@@ -169,16 +238,33 @@ export function TrainingRunDetail({
           {run.progress_epoch} of {run.progress_total_epochs || "—"}
         </strong>
         <progress
-          value={progress}
+          value={run.progress_total_epochs > 0 ? progress : undefined}
           max="100"
           aria-label={`${run.run_name} training progress`}
         />
         <span>Stage: {run.stage.replaceAll("_", " ")}</span>
+        {eta && (
+          <span>
+            Estimated epoch time remaining · {eta} at the recent recorded pace
+          </span>
+        )}
+        {active && (
+          <small>Training continues while you use other workspaces.</small>
+        )}
       </div>
       {run.error_message && (
         <div className="editor-message error">
           <strong>Training failed</strong>
           <p>{run.error_message}</p>
+          {run.status === "failed" &&
+            /\b(?:cuda|gpu)(?: error:)?\s+out of memory\b/i.test(
+              run.error_message,
+            ) && (
+              <p>
+                Start a new run with a smaller batch size, or select CPU in the
+                training settings.
+              </p>
+            )}
         </div>
       )}
       <div className="training-result-facts">
@@ -204,7 +290,38 @@ export function TrainingRunDetail({
               "No checkpoint checksum"}
           </small>
         </div>
+        <div>
+          <span>Device / precision</span>
+          <strong>
+            {run.device} / {run.precision}
+          </strong>
+          <small>{run.provider_id}</small>
+        </div>
       </div>
+      {(run.task === "detect" || run.task === "segment") && (
+        <details>
+          <summary>Read the training metrics</summary>
+          <p>
+            Training loss tracks the fit to examples used for updates. Compare
+            it with validation scores from independent examples. Improving
+            training loss alongside declining validation scores can indicate
+            overfitting.
+          </p>
+          <p>
+            {run.task === "segment"
+              ? "(M) measures mask outlines and (B) measures boxes. "
+              : "(B) measures boxes. "}
+            mAP50 averages precision across supported classes at 0.50
+            intersection over union. mAP50–95 averages performance across
+            overlap thresholds from 0.50 to 0.95. Larger values indicate better
+            agreement.
+          </p>
+          <p>
+            After training, register the best checkpoint to score its
+            predictions on a frozen split and inspect them on a new image.
+          </p>
+        </details>
+      )}
       <div className="training-chart-grid">
         {Object.entries(metricHistory)
           .filter(([key]) => !/^epoch$|^time$/i.test(key))
@@ -257,7 +374,7 @@ export function TrainingRunDetail({
                 key={item.name}
                 className="system-record-card"
                 href={trainingArtifactUrl(run.id, artifacts.indexOf(item))}
-                target="_blank"
+                download={item.name}
                 rel="noreferrer"
               >
                 <strong>
@@ -285,7 +402,7 @@ export function TrainingRunDetail({
                 key={`${artifact.relative_path}-${index}`}
                 className="system-record-card"
                 href={trainingArtifactUrl(run.id, index)}
-                target="_blank"
+                download={artifact.name}
                 rel="noreferrer"
               >
                 <strong>{artifact.name}</strong>
@@ -362,6 +479,11 @@ export function TrainingRunDetail({
             Cancel training
           </button>
         )}
+        {resumable && onResume && (
+          <button type="button" disabled={resuming} onClick={onResume}>
+            {resuming ? "Resuming…" : "Resume from checkpoint"}
+          </button>
+        )}
         {run.status === "completed" &&
           (registeredName ? (
             <span>Best model registered as {registeredName}</span>
@@ -373,7 +495,7 @@ export function TrainingRunDetail({
             >
               {registering
                 ? "Registering…"
-                : `Register best ${run.task === "segment" ? "segmenter" : "detector"}`}
+                : trainingRegistrationLabel(run.task)}
             </button>
           ))}
       </div>

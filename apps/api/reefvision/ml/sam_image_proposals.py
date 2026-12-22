@@ -15,7 +15,10 @@ from typing import Any
 from PIL import Image
 
 from reefvision.domain.errors import ValidationError
-from reefvision.ml.optional_transformers_runtime import resolve_torch_device
+from reefvision.ml.optional_transformers_runtime import (
+    prepare_inference_model,
+    resolve_torch_device,
+)
 from reefvision.schemas.sam_image_proposals import SamImageProposalsRequest
 
 SAM_INFERENCE_LOCK = threading.Lock()
@@ -28,7 +31,9 @@ def load_runtime(model_path: str, device: str) -> tuple[Any, Any, str]:
 
         resolved = str(resolve_torch_device(device))
         processor = Sam2Processor.from_pretrained(model_path, local_files_only=True)
-        model = Sam2Model.from_pretrained(model_path, local_files_only=True).to(resolved).eval()
+        model = prepare_inference_model(
+            Sam2Model.from_pretrained(model_path, local_files_only=True), resolved
+        )
         return model, processor, resolved
     except Exception as exc:
         raise ValidationError(

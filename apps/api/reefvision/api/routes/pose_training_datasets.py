@@ -16,6 +16,12 @@ from reefvision.schemas.pose_training_datasets import (
     PoseTrainingDatasetResponse,
     PoseTrainingExportFormat,
 )
+from reefvision.services.manual_pose_study import (
+    ManualPoseCohort,
+    ManualPoseDatasetRequest,
+    freeze_manual_pose_dataset,
+    manual_pose_cohorts,
+)
 from reefvision.services.pose_training_datasets import (
     PoseTrainingDatasetService,
 )
@@ -28,6 +34,22 @@ DbSession = Annotated[
     Session,
     Depends(get_db_session),
 ]
+
+
+@router.get("/projects/{project_id}/manual-pose-cohorts")
+def list_manual_cohorts(project_id: str, session: DbSession) -> list[ManualPoseCohort]:
+    return manual_pose_cohorts(session, project_id)
+
+
+@router.post(
+    "/projects/{project_id}/videos/{video_id}/manual-pose-dataset",
+    response_model=PoseTrainingDatasetResponse,
+    status_code=201,
+)
+def create_manual_dataset(
+    project_id: str, video_id: str, payload: ManualPoseDatasetRequest, session: DbSession
+) -> PoseTrainingDatasetResponse:
+    return freeze_manual_pose_dataset(session, project_id, video_id, payload)
 
 
 @router.post(

@@ -29,6 +29,10 @@ export function KeyboardShortcutsDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="keyboard-shortcuts-title"
+        onKeyDown={(event) => {
+          // Close is the reference's only interactive control.
+          if (event.key === "Tab") event.preventDefault();
+        }}
       >
         <div className="section-heading">
           <div>

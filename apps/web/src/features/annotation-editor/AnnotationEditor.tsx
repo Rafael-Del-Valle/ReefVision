@@ -1,7 +1,12 @@
+import { SegmentationInferenceLauncher } from "./SegmentationInferenceLauncher";
+import { InspectorDivider, useInspectorLayout } from "./InspectorLayout";
+import "./editorLayout.css";
+import { EnvironmentalSubjectInspector } from "../environmental-context/EnvironmentalSubjectInspector";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   startTransition,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
   type WheelEvent as ReactWheelEvent,
   useCallback,
   useEffect,
@@ -14,6 +19,7 @@ import {
 import {
   acceptAssistSession,
   acceptPrediction,
+  ApiRequestError,
   cancelJob,
   boxAssistSession,
   bulkReviewPredictions,
@@ -47,6 +53,7 @@ import {
   type Project,
 } from "../../api/client";
 import { ErrorState, LoadingState } from "../../components/ui/AsyncState";
+import { useActionConfirmation } from "../../components/ui/ActionConfirmation";
 import { shouldIgnoreShortcutTarget } from "../../components/ui/keyboardShortcuts";
 import {
   annotationEditorReducer,
@@ -63,6 +70,13 @@ import {
 } from "./annotationClipboard";
 import { deleteMaskAnnotations } from "./maskDocumentOperations";
 import { rasterMaskContentUrl } from "./rasterMaskApi";
+import { boundedDenseObjectRows } from "./denseObjectList";
+import {
+  cullViewportItems,
+  cullViewportMasks,
+  usesRasterMaskOverlay,
+  viewportImageBounds,
+} from "./viewportCulling";
 import {
   actualSizeTransform,
   boxArea,
@@ -109,6 +123,7 @@ import {
 import { useMaskRefinement } from "./useMaskRefinement";
 import { PendingMaskEditor } from "./PendingMaskEditor";
 import { ImprovePredictionsPanel } from "./ImprovePredictionsPanel";
+import type { ImageAdjustmentPin } from "./imageAdjustmentApi";
 
 interface AnnotationEditorProps {
   project: Project;
@@ -122,6 +137,10 @@ interface AnnotationEditorProps {
   };
   onClose: () => void;
   onActiveImageChange?: (imageId: string) => void;
+  adjustmentImageId?: string;
+  adjustmentControls?: ReactNode;
+  renditionUrl?: string;
+  modelAdjustment?: ImageAdjustmentPin;
 }
 
 type EditorInteraction =
@@ -152,6 +171,8 @@ type EditorInteraction =
 
 type VisibilityMutationAction = "save" | "reset";
 type VisibilityMutationTarget = "my_preference" | "project_default";
+
+const OBJECT_PAGE_SIZE = 200;
 
 interface VisibilityMutationInput {
   action: VisibilityMutationAction;
@@ -206,6 +227,8 @@ function saveStateLabel(
       return "Revision conflict";
     case "error":
       return "Save failed";
+    case "storage_full":
+      return "Storage full";
     default:
       return "Ready";
   }
@@ -257,12 +280,6 @@ function makeAnnotationId(): string {
   return `annotation-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function confirmDiscardUnsavedEdits(actionLabel: string): boolean {
-  return window.confirm(
-    `Saving failed. Discard unsaved local annotation edits and ${actionLabel}?`,
-  );
-}
-
 /**
  * Preserve a thumbnail preview when a source-resolution preload fails.
  * The preview is not a substitute for source imagery during scientific review.
@@ -284,8 +301,14 @@ export function AnnotationEditor({
   launchContext,
   onClose,
   onActiveImageChange,
+  adjustmentImageId,
+  adjustmentControls,
+  renditionUrl,
+  modelAdjustment,
 }: AnnotationEditorProps) {
+  const inspector = useInspectorLayout();
   const queryClient = useQueryClient();
+  const { confirm, confirmationDialog } = useActionConfirmation();
   const [currentImageId, setCurrentImageId] = useState(initialImageId);
   const [state, dispatch] = useReducer(
     annotationEditorReducer,
@@ -320,6 +343,19 @@ export function AnnotationEditor({
     null,
   );
   const [deployModelId, setDeployModelId] = useState("");
+  const [chosenModelRecipe, setChosenModelRecipe] = useState<string | null>(
+    null,
+  );
+  const offeredModelAdjustment =
+    adjustmentImageId === currentImageId ? modelAdjustment : undefined;
+  const selectedModelAdjustment =
+    offeredModelAdjustment?.recipe_id === chosenModelRecipe
+      ? offeredModelAdjustment
+      : undefined;
+  useEffect(
+    () => setChosenModelRecipe(null),
+    [offeredModelAdjustment?.recipe_id],
+  );
   const [deployConfidence, setDeployConfidence] = useState("0.25");
   const [quickReviewConfidence, setQuickReviewConfidence] = useState("50");
   const [quickReviewOpen, setQuickReviewOpen] = useState(false);
@@ -347,6 +383,8 @@ export function AnnotationEditor({
   const [predictionGeometryOverrides, setPredictionGeometryOverrides] =
     useState<Record<string, ReviewedPredictionGeometry>>({});
   const [objectFilter, setObjectFilter] = useState("");
+  const [objectPage, setObjectPage] = useState(0);
+  const [objectJump, setObjectJump] = useState("");
   const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
   const [fullImageRetry, setFullImageRetry] = useState(0);
   const [imagePreload, setImagePreload] = useState<{
@@ -364,6 +402,17 @@ export function AnnotationEditor({
   const savePromiseRef = useRef<Promise<boolean> | null>(null);
   const assistSessionRef = useRef<AssistSession | null>(assistSession);
   const annotationClipboardRef = useRef<AnnotationClipboard | null>(null);
+
+  const resetToSession = useCallback((session: AnnotationSession) => {
+    dispatch({ type: "loadSession", session });
+    loadedImageIdRef.current = session.image.id;
+    setSamReviewProposalId(null);
+    setHideAnnotations(false);
+    setSelectedPredictionIds([]);
+    setPredictionGeometryOverrides({});
+    setInteraction(null);
+    setView(null);
+  }, []);
 
   useEffect(() => {
     stateRef.current = state;
@@ -392,7 +441,7 @@ export function AnnotationEditor({
   }, [project.id]);
 
   const sessionQuery = useQuery({
-    queryKey: ["annotation-session", currentImageId],
+    queryKey: ["annotation-session", project.id, currentImageId],
     queryFn: ({ signal }) => getAnnotationSession(currentImageId, signal),
     refetchOnWindowFocus: false,
   });
@@ -413,8 +462,15 @@ export function AnnotationEditor({
     queryKey: ["models", project.id, "detector"],
     queryFn: () => getModels(project.id, "detector"),
   });
+  const deployableModels = useMemo(
+    () =>
+      detectorModels.data?.filter(
+        (model) => model.provider_name !== "sleap_nn",
+      ) ?? [],
+    [detectorModels.data],
+  );
   const activeDetectorModelId =
-    detectorModels.data?.find(
+    deployableModels.find(
       (model) => model.metadata_json.active_for_predictions === true,
     )?.id ?? "";
   const samInstallJobQuery = useQuery({
@@ -471,13 +527,10 @@ export function AnnotationEditor({
   });
 
   useEffect(() => {
-    if (!deployModelId && detectorModels.data?.[0]) {
-      const active = detectorModels.data.find(
-        (model) => model.metadata_json.active_for_predictions === true,
-      );
-      setDeployModelId((active ?? detectorModels.data[0]).id);
+    if (!deployableModels.some((model) => model.id === deployModelId)) {
+      setDeployModelId(activeDetectorModelId || deployableModels[0]?.id || "");
     }
-  }, [deployModelId, detectorModels.data]);
+  }, [activeDetectorModelId, deployModelId, deployableModels]);
 
   useEffect(() => {
     const session = sessionQuery.data;
@@ -498,15 +551,8 @@ export function AnnotationEditor({
     ) {
       return;
     }
-    dispatch({ type: "loadSession", session });
-    loadedImageIdRef.current = session.image.id;
-    setSamReviewProposalId(null);
-    setHideAnnotations(false);
-    setSelectedPredictionIds([]);
-    setPredictionGeometryOverrides({});
-    setInteraction(null);
-    setView(null);
-  }, [currentImageId, sessionQuery.data]);
+    resetToSession(session);
+  }, [currentImageId, resetToSession, sessionQuery.data]);
 
   const readyAssistModels = useMemo(
     () =>
@@ -560,12 +606,13 @@ export function AnnotationEditor({
     ].filter((imageId): imageId is string => Boolean(imageId));
     neighborIds.forEach((imageId) => {
       void queryClient.prefetchQuery({
-        queryKey: ["annotation-session", imageId],
+        queryKey: ["annotation-session", project.id, imageId],
         queryFn: ({ signal }) => getAnnotationSession(imageId, signal),
       });
     });
   }, [
     queryClient,
+    project.id,
     sessionQuery.data?.next_image_id,
     sessionQuery.data?.previous_image_id,
   ]);
@@ -689,6 +736,10 @@ export function AnnotationEditor({
   }, [containerSize.height, containerSize.width, imageSize]);
 
   const currentView = view ?? fallbackView;
+  const viewportBounds = useMemo(
+    () => viewportImageBounds(currentView, containerSize),
+    [containerSize, currentView],
+  );
 
   useEffect(() => {
     viewRef.current = currentView;
@@ -706,6 +757,19 @@ export function AnnotationEditor({
       }),
     );
   }, [containerSize, imageSize]);
+
+  const zoomBy = useCallback(
+    (factor: number) => {
+      const current = viewRef.current;
+      if (!current) return;
+      const center = {
+        x: containerSize.width / 2,
+        y: containerSize.height / 2,
+      };
+      setView(zoomAtPoint(current, center, clampScale(current.scale * factor)));
+    },
+    [containerSize.height, containerSize.width],
+  );
 
   const showActualSize = useCallback(() => {
     if (!imageSize) return;
@@ -741,6 +805,66 @@ export function AnnotationEditor({
     () =>
       new Map(labelClasses.map((labelClass) => [labelClass.id, labelClass])),
     [labelClasses],
+  );
+  const normalizedObjectFilter = objectFilter.trim().toLowerCase();
+  const filteredObjectBoxes = useMemo(
+    () =>
+      state.document.annotations.filter((annotation) =>
+        (labelClassesById.get(annotation.label_class_id)?.name ?? "")
+          .toLowerCase()
+          .includes(normalizedObjectFilter),
+      ),
+    [labelClassesById, normalizedObjectFilter, state.document.annotations],
+  );
+  const filteredObjectMasks = useMemo(
+    () =>
+      state.document.maskAnnotations.filter(
+        (mask) =>
+          mask != null &&
+          (labelClassesById.get(mask.label_class_id ?? "")?.name ?? "")
+            .toLowerCase()
+            .includes(normalizedObjectFilter),
+      ),
+    [labelClassesById, normalizedObjectFilter, state.document.maskAnnotations],
+  );
+  const filteredObjectCount =
+    filteredObjectBoxes.length + filteredObjectMasks.length;
+  const lastObjectPage = Math.max(
+    0,
+    Math.ceil(filteredObjectCount / OBJECT_PAGE_SIZE) - 1,
+  );
+  const visibleObjectPage = Math.min(objectPage, lastObjectPage);
+  const objectStart = visibleObjectPage * OBJECT_PAGE_SIZE;
+  const objectPosition = Number(objectJump);
+  const canJumpToObject =
+    Number.isSafeInteger(objectPosition) &&
+    objectPosition > 0 &&
+    objectPosition <= filteredObjectCount;
+  const denseObjectRows = useMemo(
+    () =>
+      boundedDenseObjectRows(
+        filteredObjectBoxes,
+        filteredObjectMasks,
+        OBJECT_PAGE_SIZE,
+        state.selectedIds,
+        state.selectedMaskIds,
+        objectStart,
+      ),
+    [
+      filteredObjectBoxes,
+      filteredObjectMasks,
+      objectStart,
+      state.selectedIds,
+      state.selectedMaskIds,
+    ],
+  );
+  const selectedBoxSet = useMemo(
+    () => new Set(state.selectedIds),
+    [state.selectedIds],
+  );
+  const selectedMaskSet = useMemo(
+    () => new Set(state.selectedMaskIds),
+    [state.selectedMaskIds],
   );
   const allClassIds = useMemo(
     () => labelClasses.map((labelClass) => labelClass.id),
@@ -945,6 +1069,23 @@ export function AnnotationEditor({
           ),
     [annotationHiddenClassSet, hideAnnotations, renderedAnnotations],
   );
+  const viewportAnnotations = useMemo(
+    () => cullViewportItems(visibleAnnotations, viewportBounds),
+    [viewportBounds, visibleAnnotations],
+  );
+  const viewportPredictions = useMemo(
+    () => cullViewportItems(visiblePredictions, viewportBounds),
+    [viewportBounds, visiblePredictions],
+  );
+  const viewportMasks = useMemo(
+    () => cullViewportMasks(state.document.maskAnnotations, viewportBounds),
+    [state.document.maskAnnotations, viewportBounds],
+  );
+
+  useEffect(() => {
+    setObjectPage(0);
+    setObjectJump("");
+  }, [currentImageId]);
 
   const setSessionVisibilityOverride = useCallback(
     (layerType: ClassVisibilityLayerType, hiddenClassIds: string[]) => {
@@ -1235,18 +1376,26 @@ export function AnnotationEditor({
   }, [samInstallJobQuery.data]);
 
   const deployModelMutation = useMutation({
-    mutationFn: (modelId: string) => {
+    mutationFn: ({
+      modelId,
+      input,
+    }: {
+      modelId: string;
+      input?: ImageAdjustmentPin;
+    }) => {
       if (!modelId) {
         throw new Error("Choose a trained or imported project model first");
       }
       return createInferenceJob(project.id, {
         model_id: modelId,
         image_ids: [currentImageId],
+        ...(input ? { image_adjustment: input } : {}),
         confidence_threshold: Number(deployConfidence),
         device: deployDevice,
       });
     },
-    onSuccess: (job) => {
+    onSuccess: (job, { input }) => {
+      if (input) setChosenModelRecipe(null);
       completedDeployJobRef.current = null;
       setDeployJobId(job.id);
       localStorage.setItem(
@@ -1403,10 +1552,13 @@ export function AnnotationEditor({
   const bulkReviewMutation = useMutation({
     mutationFn: ({
       action,
-      selected,
+      proposals,
+      classId,
     }: {
       action: "accept" | "reject";
-      selected: boolean;
+      imageId: string;
+      proposals: PredictionProposal[];
+      classId: string | null;
     }) => {
       if (thumbnailOnlyPreview)
         throw new Error(
@@ -1416,11 +1568,8 @@ export function AnnotationEditor({
         throw new Error(
           "Save your annotation edits before accepting predictions.",
         );
-      const proposals = visiblePredictions.filter(
-        (proposal) => !selected || selectedPredictionIds.includes(proposal.id),
-      );
       const unlabeled = proposals.some((proposal) => !proposal.label_class_id);
-      if (action === "accept" && unlabeled && !activeClassId)
+      if (action === "accept" && unlabeled && !classId)
         throw new Error(
           "Choose a class before accepting class-agnostic proposals.",
         );
@@ -1436,11 +1585,23 @@ export function AnnotationEditor({
         action,
         proposal_ids: proposals.map((proposal) => proposal.id),
         ...(action === "accept" && unlabeled
-          ? { label_class_id: activeClassId! }
+          ? { label_class_id: classId! }
           : {}),
       });
     },
-    onSuccess: async (_, { action }) => {
+    onSuccess: async (_, { action, imageId }) => {
+      if (currentImageIdRef.current !== imageId) {
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: ["annotation-session", project.id, imageId],
+          }),
+          queryClient.invalidateQueries({
+            queryKey: ["predictions", imageId],
+          }),
+          queryClient.invalidateQueries({ queryKey: ["images", project.id] }),
+        ]);
+        return;
+      }
       await Promise.all([
         predictionQuery.refetch(),
         action === "accept" ? sessionQuery.refetch() : Promise.resolve(),
@@ -1450,6 +1611,52 @@ export function AnnotationEditor({
       setSamReviewProposalId(null);
     },
   });
+
+  async function confirmBulkReview(
+    action: "accept" | "reject",
+    selected: boolean,
+  ) {
+    const imageId = currentImageId;
+    const classId = activeClassId;
+    const proposals = visiblePredictions.filter(
+      (proposal) => !selected || selectedPredictionIds.includes(proposal.id),
+    );
+    if (
+      !proposals.length ||
+      thumbnailOnlyPreview ||
+      bulkReviewMutation.isPending
+    )
+      return;
+    const accepted = await confirm({
+      title:
+        action === "accept" ? "Accept predictions?" : "Reject predictions?",
+      message:
+        action === "accept"
+          ? `Accept ${proposals.length} ${selected ? "selected" : "visible"} pending predictions? Class-agnostic masks use the selected class. Original model provenance stays with the accepted annotations.`
+          : `Reject ${proposals.length} visible pending predictions? The prediction records will be preserved.`,
+      confirmLabel:
+        action === "accept" ? "Accept predictions" : "Reject predictions",
+      destructive: action === "reject",
+    });
+    if (accepted && currentImageIdRef.current === imageId) {
+      bulkReviewMutation.mutate({ action, imageId, proposals, classId });
+    }
+  }
+
+  // Acceptance writes a new server revision. Keep local edits paused until the
+  // existing clean-document hydrator has adopted that revision.
+  const annotationRevisionUpdating =
+    acceptPredictionMutation.isPending ||
+    acceptAssistMutation.isPending ||
+    (bulkReviewMutation.isPending &&
+      bulkReviewMutation.variables.action === "accept") ||
+    ((acceptPredictionMutation.isSuccess ||
+      acceptAssistMutation.isSuccess ||
+      (bulkReviewMutation.isSuccess &&
+        bulkReviewMutation.variables.action === "accept")) &&
+      !dirty &&
+      sessionQuery.data?.image.id === currentImageId &&
+      sessionQuery.data.image.annotation_revision > state.baseRevision);
 
   const setSelection = useCallback((selection: string[]) => {
     dispatch({ type: "setSelection", selection });
@@ -1465,6 +1672,7 @@ export function AnnotationEditor({
       selection?: string[],
       maskSelection?: string[],
     ) => {
+      if (annotationRevisionUpdating) return;
       dispatch({
         type: "commitDocument",
         document,
@@ -1472,7 +1680,7 @@ export function AnnotationEditor({
         maskSelection,
       });
     },
-    [],
+    [annotationRevisionUpdating],
   );
 
   const applyClassToSelection = useCallback(
@@ -1718,6 +1926,7 @@ export function AnnotationEditor({
   }, [copySelection, pasteClipboard]);
 
   const saveNow = useCallback((): Promise<boolean> => {
+    if (annotationRevisionUpdating) return Promise.resolve(false);
     if (thumbnailOnlyPreview) {
       setShortcutMessage(
         "Load the full-resolution image before saving annotation changes.",
@@ -1739,7 +1948,7 @@ export function AnnotationEditor({
     )
       .then(async (response) => {
         queryClient.setQueryData<AnnotationSession>(
-          ["annotation-session", currentImageIdRef.current],
+          ["annotation-session", project.id, currentImageIdRef.current],
           (current) =>
             current
               ? {
@@ -1763,6 +1972,8 @@ export function AnnotationEditor({
           type: "saveFailed",
           message,
           conflict: message.toLowerCase().includes("conflict"),
+          storageFull:
+            error instanceof ApiRequestError && error.code === "storage_full",
         });
         return false;
       })
@@ -1771,7 +1982,12 @@ export function AnnotationEditor({
       });
     savePromiseRef.current = promise;
     return promise;
-  }, [project.id, queryClient, thumbnailOnlyPreview]);
+  }, [
+    annotationRevisionUpdating,
+    project.id,
+    queryClient,
+    thumbnailOnlyPreview,
+  ]);
 
   const flushPendingSave = useCallback(async (): Promise<boolean> => {
     if (savePromiseRef.current) {
@@ -1787,7 +2003,11 @@ export function AnnotationEditor({
     if (!sessionQuery.data || interaction || thumbnailOnlyPreview) {
       return;
     }
-    if (!dirty || state.saveState === "saving") {
+    if (
+      !dirty ||
+      state.saveState === "saving" ||
+      state.saveState === "storage_full"
+    ) {
       return;
     }
     const timeoutId = window.setTimeout(() => {
@@ -1878,7 +2098,7 @@ export function AnnotationEditor({
     }
     setShowPredictions(true);
     if (activeDetectorModelId)
-      deployModelMutation.mutate(activeDetectorModelId);
+      deployModelMutation.mutate({ modelId: activeDetectorModelId });
     else fullImageMutation.mutate();
   };
 
@@ -1896,6 +2116,26 @@ export function AnnotationEditor({
           setEditProposalId(null);
         }
         return;
+      }
+
+      if (annotationRevisionUpdating) return;
+
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        if (!thumbnailOnlyPreview) void saveNow();
+        return;
+      }
+      if (!event.metaKey && !event.ctrlKey && !event.altKey) {
+        if (["+", "=", "-"].includes(event.key)) {
+          event.preventDefault();
+          zoomBy(event.key === "-" ? 1 / 1.25 : 1.25);
+          return;
+        }
+        if (event.key === "0") {
+          event.preventDefault();
+          showActualSize();
+          return;
+        }
       }
 
       // Shift+Digit1/2 are editor actions, while plain 1–9 still choose classes.
@@ -2034,6 +2274,7 @@ export function AnnotationEditor({
     applyClassToSelection,
     currentImageId,
     activeDetectorModelId,
+    annotationRevisionUpdating,
     deployModelMutation,
     predictImage,
     refinement,
@@ -2050,6 +2291,10 @@ export function AnnotationEditor({
     pasteClipboard,
     duplicateSelection,
     fitToScreen,
+    zoomBy,
+    showActualSize,
+    saveNow,
+    thumbnailOnlyPreview,
     flushPendingSave,
     labelClasses,
     selectPredictionAt,
@@ -2189,41 +2434,99 @@ export function AnnotationEditor({
     runSamOnBox,
   ]);
 
+  const confirmDiscardUnsavedEdits = useCallback(
+    (actionLabel: string) =>
+      confirm({
+        title: "Discard annotation edits?",
+        message: `Saving failed. Discard unsaved local annotation edits and ${actionLabel}?`,
+        confirmLabel: "Discard edits",
+        destructive: true,
+      }),
+    [confirm],
+  );
+
   const navigateToImage = useCallback(
     async (imageId: string | null) => {
       if (!imageId) {
         return;
       }
+      const fromImage = currentImageIdRef.current;
       if (!(await flushPendingSave())) {
         if (!isDirty(stateRef.current)) {
           return;
         }
-        if (!confirmDiscardUnsavedEdits("open another image")) {
+        if (!(await confirmDiscardUnsavedEdits("open another image"))) {
           return;
         }
       }
+      if (currentImageIdRef.current !== fromImage) return;
       await clearAssistSession(true);
       setInteraction(null);
       startTransition(() => {
         setCurrentImageId(imageId);
       });
     },
-    [clearAssistSession, flushPendingSave],
+    [clearAssistSession, confirmDiscardUnsavedEdits, flushPendingSave],
   );
 
   const handleClose = useCallback(async () => {
+    const imageId = currentImageIdRef.current;
     if (!(await flushPendingSave())) {
       if (!isDirty(stateRef.current)) {
         return;
       }
-      if (!confirmDiscardUnsavedEdits("return to the gallery")) {
+      if (!(await confirmDiscardUnsavedEdits("return to the gallery"))) {
         return;
       }
     }
+    if (currentImageIdRef.current !== imageId) return;
     await clearAssistSession(true);
     setInteraction(null);
     onClose();
-  }, [clearAssistSession, flushPendingSave, onClose]);
+  }, [
+    clearAssistSession,
+    confirmDiscardUnsavedEdits,
+    flushPendingSave,
+    onClose,
+  ]);
+
+  async function reloadSavedRevision() {
+    const imageId = currentImageId;
+    const documentVersion = stateRef.current.documentVersion;
+    if (
+      !(await confirm({
+        title: "Reload the saved revision?",
+        message:
+          "Discard unsaved local edits and reload the latest saved revision?",
+        confirmLabel: "Discard and reload",
+        destructive: true,
+      }))
+    )
+      return;
+    await savePromiseRef.current;
+    if (
+      currentImageIdRef.current !== imageId ||
+      stateRef.current.documentVersion !== documentVersion
+    )
+      return;
+    const refreshed = await sessionQuery.refetch();
+    if (
+      currentImageIdRef.current !== imageId ||
+      stateRef.current.documentVersion !== documentVersion
+    )
+      return;
+    if (
+      refreshed.isSuccess &&
+      refreshed.data?.image.id === imageId &&
+      refreshed.data.image.annotation_revision >= stateRef.current.baseRevision
+    ) {
+      resetToSession(refreshed.data);
+    } else {
+      setShortcutMessage(
+        "Could not load the saved revision. Your local edits are still open.",
+      );
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -2476,6 +2779,7 @@ export function AnnotationEditor({
   if (sessionQuery.isPending || !sessionQuery.data || !imageSize) {
     return (
       <div className="annotation-editor-shell">
+        {confirmationDialog}
         <div className="annotation-editor-splash">
           {sessionQuery.error ? (
             <ErrorState
@@ -2513,12 +2817,14 @@ export function AnnotationEditor({
   const currentLabelClasses = labelClasses;
   const strokeScale = 1 / resolvedView.scale;
   const handleRadius = Math.max(4 * strokeScale, 2);
-  const imageHref = annotationImageSource(
+  const originalHref = annotationImageSource(
     image.id,
     image.thumbnail_path,
     fullImageLoaded,
     fullImageRetry,
   );
+  const imageHref =
+    (adjustmentImageId === image.id ? renditionUrl : undefined) ?? originalHref;
   const imageRenderKey = `${image.id}:${fullImageRetry}:${fullImageLoaded}`;
   const assistAcceptLabelClassId =
     (assistSourcePrediction
@@ -2534,13 +2840,23 @@ export function AnnotationEditor({
     : null;
 
   return (
-    <div className="annotation-editor-shell" data-testid="annotation-editor">
+    <div
+      className="annotation-editor-shell annotation-workbench"
+      data-testid="annotation-editor"
+      data-inspector-visible={inspector.layout.visible}
+      style={
+        {
+          "--inspector-width": inspector.layout.width + "px",
+        } as React.CSSProperties
+      }
+    >
+      {confirmationDialog}
       <header className="annotation-editor-topbar">
         <div>
-          <p className="eyebrow">Manual annotation editor</p>
           <h2>{image.original_filename}</h2>
           <p className="annotation-editor-subtitle">
-            {project.name} | {image.width_px} x {image.height_px} px
+            <span>Manual annotation editor</span> · {project.name} |{" "}
+            {image.width_px} x {image.height_px} px
           </p>
           {launchContext?.contextTitle && (
             <div className="annotation-editor-context">
@@ -2551,7 +2867,16 @@ export function AnnotationEditor({
             </div>
           )}
         </div>
-        <div className="annotation-editor-actions">
+        <div
+          className="annotation-editor-actions"
+          data-segmentation-image-id={image.id}
+        >
+          <SegmentationInferenceLauncher
+            key={image.id}
+            projectId={project.id}
+            imageId={image.id}
+            onQueued={setDeployJobId}
+          />
           <button
             type="button"
             className="secondary"
@@ -2561,11 +2886,66 @@ export function AnnotationEditor({
           >
             Fit (F)
           </button>
-          <button type="button" className="secondary" onClick={showActualSize}>
+          <button
+            type="button"
+            className="secondary"
+            aria-keyshortcuts="0"
+            title="One source pixel per screen pixel (0)"
+            onClick={showActualSize}
+          >
             Actual Size (100%)
           </button>
-          <button type="button" className="secondary" onClick={fitToScreen}>
-            Reset View
+          <button
+            type="button"
+            className="secondary"
+            aria-label="Zoom out"
+            title="Zoom out (−)"
+            aria-keyshortcuts="-"
+            onClick={() => zoomBy(1 / 1.25)}
+          >
+            −
+          </button>
+          <output className="annotation-zoom-value" aria-label="Image zoom">
+            {Math.round((currentView?.scale ?? 1) * 100)}%
+          </output>
+          <button
+            type="button"
+            className="secondary"
+            aria-label="Zoom in"
+            title="Zoom in (+)"
+            aria-keyshortcuts="+"
+            onClick={() => zoomBy(1.25)}
+          >
+            +
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            title="Undo (Ctrl/Cmd+Z)"
+            aria-keyshortcuts="Control+Z Meta+Z"
+            disabled={!canUndo || annotationRevisionUpdating}
+            onClick={() => dispatch({ type: "undo" })}
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            title="Redo (Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y)"
+            aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y Meta+Y"
+            disabled={!canRedo || annotationRevisionUpdating}
+            onClick={() => dispatch({ type: "redo" })}
+          >
+            Redo
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            aria-controls="annotation-inspector"
+            aria-expanded={inspector.layout.visible}
+            onClick={inspector.toggle}
+          >
+            {inspector.layout.visible ? "Hide inspector" : "Show inspector"}
           </button>
           <button
             type="button"
@@ -2592,59 +2972,9 @@ export function AnnotationEditor({
           <button
             type="button"
             className="secondary"
-            disabled={
-              samAssistMutation.isPending || samInstallMutation.isPending
-            }
-            title="Segment one selected box, or draw a SAM prompt box"
-            onClick={() => {
-              const box = state.document.annotations.find((annotation) =>
-                state.selectedIds.includes(annotation.id),
-              );
-              if (box) runSamOnBox(box);
-              else {
-                setSamPromptArmed(true);
-                setShortcutMessage(
-                  "SAM prompt mode: draw a box around an object.",
-                );
-              }
-            }}
-          >
-            SAM box prompt
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            disabled={imagePredictionBusy}
-            title="Generate full-image proposals (Shift+1)"
-            aria-keyshortcuts="Shift+1"
-            onClick={predictImage}
-          >
-            Predict objects in image (Shift+1)
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            disabled={refinement.busy || Boolean(refinement.reason)}
-            aria-keyshortcuts="Shift+2"
-            title={
-              refinement.reason ??
-              "Compare a proposed boundary before replacing this mask"
-            }
-            onClick={refinement.start}
-          >
-            Refine selected mask (Shift+2)
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => setLearningOpen((value) => !value)}
-          >
-            Improve Predictions
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            disabled={thumbnailOnlyPreview}
+            disabled={thumbnailOnlyPreview || annotationRevisionUpdating}
+            aria-keyshortcuts="Control+s Meta+s"
+            title="Save now (Ctrl+S)"
             onClick={() => void saveNow()}
           >
             Save now
@@ -2695,7 +3025,23 @@ export function AnnotationEditor({
             <small>Box</small>
           </button>
         </aside>
-        <aside className="annotation-editor-sidebar">
+        {inspector.layout.visible && (
+          <InspectorDivider
+            width={inspector.layout.width}
+            resize={inspector.resize}
+          />
+        )}
+        <aside
+          id="annotation-inspector"
+          className="annotation-editor-sidebar"
+          aria-label="Annotation inspector"
+          hidden={!inspector.layout.visible}
+        >
+          {adjustmentImageId === image.id && adjustmentControls}
+          <EnvironmentalSubjectInspector
+            projectId={project.id}
+            subject={{ image_id: image.id }}
+          />
           <div className="annotation-inspector-heading">
             <p className="eyebrow">Inspector</p>
             <h3>Image annotations</h3>
@@ -2706,17 +3052,11 @@ export function AnnotationEditor({
                 <p className="eyebrow">Workflow</p>
                 <h3>Image state</h3>
               </div>
-              <span
-                className={`save-chip save-${state.saveState}`}
-                data-testid="annotation-save-state"
-              >
-                {saveStatusText}
-              </span>
             </div>
             <label>
               Annotation status
               <select
-                disabled={thumbnailOnlyPreview}
+                disabled={thumbnailOnlyPreview || annotationRevisionUpdating}
                 value={state.document.annotation_status}
                 onChange={(event) =>
                   commitDocument({
@@ -2734,6 +3074,7 @@ export function AnnotationEditor({
               </select>
             </label>
             {(state.saveState === "error" ||
+              state.saveState === "storage_full" ||
               state.saveState === "conflict") && (
               <div className="editor-message error">
                 <p>{state.saveMessage}</p>
@@ -2748,15 +3089,7 @@ export function AnnotationEditor({
                   <button
                     type="button"
                     className="secondary"
-                    onClick={async () => {
-                      const shouldReload = window.confirm(
-                        "Discard unsaved local edits and reload the latest saved revision?",
-                      );
-                      if (!shouldReload) {
-                        return;
-                      }
-                      await sessionQuery.refetch();
-                    }}
+                    onClick={() => void reloadSavedRevision()}
                   >
                     Reload latest
                   </button>
@@ -2766,28 +3099,105 @@ export function AnnotationEditor({
           </section>
 
           <section className="annotation-sidebar-section">
+            <h3>Prediction tools</h3>
+            <div className="annotation-editor-inline-actions">
+              {" "}
+              <button
+                type="button"
+                className="secondary"
+                disabled={
+                  samAssistMutation.isPending || samInstallMutation.isPending
+                }
+                title="Segment one selected box, or draw a SAM prompt box"
+                onClick={() => {
+                  const box = state.document.annotations.find((annotation) =>
+                    state.selectedIds.includes(annotation.id),
+                  );
+                  if (box) runSamOnBox(box);
+                  else {
+                    setSamPromptArmed(true);
+                    setShortcutMessage(
+                      "SAM prompt mode: draw a box around an object.",
+                    );
+                  }
+                }}
+              >
+                SAM box prompt
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={imagePredictionBusy}
+                title="Generate full-image proposals (Shift+1)"
+                aria-keyshortcuts="Shift+1"
+                onClick={predictImage}
+              >
+                Predict objects in image (Shift+1)
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={refinement.busy || Boolean(refinement.reason)}
+                aria-keyshortcuts="Shift+2"
+                title={
+                  refinement.reason ??
+                  "Compare a proposed boundary before replacing this mask"
+                }
+                onClick={refinement.start}
+              >
+                Refine selected mask (Shift+2)
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setLearningOpen((value) => !value)}
+              >
+                Improve Predictions
+              </button>
+            </div>
+            <label>
+              SAM 2.1 model
+              <select
+                aria-label="SAM 2.1 model for editor shortcuts"
+                value={samModelVariant}
+                onChange={(event) => {
+                  setSamModelVariant(event.target.value);
+                  setSamPendingBox(null);
+                  setSamInstallJobId(null);
+                }}
+              >
+                <option value="tiny">Tiny</option>
+                <option value="small">Small</option>
+                <option value="base-plus">Base+</option>
+                <option value="large">Large</option>
+              </select>
+            </label>
+          </section>
+          <section className="annotation-sidebar-section">
             <div className="section-heading">
               <div>
                 <p className="eyebrow">Project model</p>
                 <h3>Deploy trained model</h3>
               </div>
-              <span>{detectorModels.data?.length ?? 0} available</span>
+              <span>{deployableModels.length} available</span>
             </div>
             <label>
               Trained or imported model
               <select
                 value={deployModelId}
                 onChange={(event) => setDeployModelId(event.target.value)}
-                disabled={!detectorModels.data?.length}
+                disabled={!deployableModels.length}
               >
-                {detectorModels.data?.length ? (
-                  detectorModels.data.map((model) => (
+                {deployableModels.length ? (
+                  deployableModels.map((model) => (
                     <option key={model.id} value={model.id}>
                       {model.display_name}
                     </option>
                   ))
                 ) : (
-                  <option value="">No project models registered</option>
+                  <option value="">
+                    No compatible project models available
+                  </option>
                 )}
               </select>
             </label>
@@ -2818,15 +3228,33 @@ export function AnnotationEditor({
               on this image. Grounding DINO and other prompted, open-vocabulary
               tools remain separate assist workflows.
             </p>
-            {!detectorModels.isPending && detectorModels.data?.length === 0 && (
-              <p className="annotation-helper" role="status">
-                No trained detector is registered for this project. Register a
-                local detector in Model Hub to run image-wide class-aware
-                inference. Use Predict objects in image for class-agnostic SAM
-                proposals. SAM masks do not train a detector from your edits
-                automatically.
-              </p>
+            {offeredModelAdjustment && (
+              <label className="image-adjustment-opt-in">
+                <input
+                  type="checkbox"
+                  checked={Boolean(selectedModelAdjustment)}
+                  onChange={(event) =>
+                    setChosenModelRecipe(
+                      event.target.checked
+                        ? offeredModelAdjustment.recipe_id
+                        : null,
+                    )
+                  }
+                />
+                Use saved adjustment for the next model run
+              </label>
             )}
+            {!detectorModels.isPending &&
+              !detectorModels.isError &&
+              deployableModels.length === 0 && (
+                <p className="annotation-helper" role="status">
+                  No compatible detector is available for this project. Register
+                  a local detector in Model Hub to run image-wide class-aware
+                  inference. Use Predict objects in image for class-agnostic SAM
+                  proposals. SAM masks do not train a detector from your edits
+                  automatically.
+                </p>
+              )}
             {detectorModels.isError && (
               <p className="form-error" role="alert">
                 Could not load registered detectors:{" "}
@@ -2836,12 +3264,17 @@ export function AnnotationEditor({
             <button
               type="button"
               disabled={
-                !deployModelId ||
+                !deployableModels.some((model) => model.id === deployModelId) ||
                 deployModelMutation.isPending ||
                 deployJobQuery.data?.status === "queued" ||
                 deployJobQuery.data?.status === "running"
               }
-              onClick={() => deployModelMutation.mutate(deployModelId)}
+              onClick={() =>
+                deployModelMutation.mutate({
+                  modelId: deployModelId,
+                  input: selectedModelAdjustment,
+                })
+              }
             >
               {deployModelMutation.isPending
                 ? "Queueing model..."
@@ -2985,19 +3418,7 @@ export function AnnotationEditor({
                   predictionStatusFilter !== "pending" ||
                   bulkReviewMutation.isPending
                 }
-                onClick={() => {
-                  const count = visiblePredictions.length;
-                  if (
-                    window.confirm(
-                      `Accept ${count} visible pending predictions? Class-agnostic masks use the currently selected class. Original model provenance will be preserved.`,
-                    )
-                  ) {
-                    bulkReviewMutation.mutate({
-                      action: "accept",
-                      selected: false,
-                    });
-                  }
-                }}
+                onClick={() => void confirmBulkReview("accept", false)}
               >
                 Accept visible
               </button>
@@ -3010,17 +3431,7 @@ export function AnnotationEditor({
                   predictionStatusFilter !== "pending" ||
                   bulkReviewMutation.isPending
                 }
-                onClick={() => {
-                  if (
-                    window.confirm(
-                      `Accept ${selectedPredictionIds.length} selected pending predictions? Class-agnostic masks use the currently selected class.`,
-                    )
-                  )
-                    bulkReviewMutation.mutate({
-                      action: "accept",
-                      selected: true,
-                    });
-                }}
+                onClick={() => void confirmBulkReview("accept", true)}
               >
                 Accept selected
               </button>
@@ -3033,19 +3444,7 @@ export function AnnotationEditor({
                   predictionStatusFilter !== "pending" ||
                   bulkReviewMutation.isPending
                 }
-                onClick={() => {
-                  const count = visiblePredictions.length;
-                  if (
-                    window.confirm(
-                      `Reject ${count} pending predictions? The prediction records will be preserved.`,
-                    )
-                  ) {
-                    bulkReviewMutation.mutate({
-                      action: "reject",
-                      selected: false,
-                    });
-                  }
-                }}
+                onClick={() => void confirmBulkReview("reject", false)}
               >
                 Reject visible
               </button>
@@ -3226,25 +3625,7 @@ export function AnnotationEditor({
                 <h3>Annotation classes</h3>
               </div>
             </div>
-            <label className="annotation-active-class-control">
-              <span>Active annotation class</span>
-              <select
-                data-testid="active-annotation-class"
-                value={activeClassId ?? ""}
-                disabled={selectableLabelClasses.length === 0}
-                onChange={(event) => applyClassToSelection(event.target.value)}
-              >
-                {selectableLabelClasses.length === 0 ? (
-                  <option value="">No active classes available</option>
-                ) : (
-                  selectableLabelClasses.map((labelClass) => (
-                    <option key={labelClass.id} value={labelClass.id}>
-                      {labelClass.name}
-                    </option>
-                  ))
-                )}
-              </select>
-            </label>
+
             {selectableLabelClasses.length === 0 && (
               <div className="editor-message error" role="alert">
                 <p>
@@ -3494,26 +3875,6 @@ export function AnnotationEditor({
                 <button
                   type="button"
                   className="secondary"
-                  title="Undo (Ctrl/Cmd+Z)"
-                  aria-keyshortcuts="Control+Z Meta+Z"
-                  disabled={!canUndo}
-                  onClick={() => dispatch({ type: "undo" })}
-                >
-                  Undo
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  title="Redo (Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y)"
-                  aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y Meta+Y"
-                  disabled={!canRedo}
-                  onClick={() => dispatch({ type: "redo" })}
-                >
-                  Redo
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
                   title="Copy to ReefVision's internal clipboard (Ctrl/Cmd+C)"
                   aria-keyshortcuts="Control+C Meta+C"
                   disabled={selectedObjectCount === 0}
@@ -3564,7 +3925,11 @@ export function AnnotationEditor({
               <input
                 value={objectFilter}
                 placeholder="Filter by class"
-                onChange={(event) => setObjectFilter(event.target.value)}
+                onChange={(event) => {
+                  setObjectFilter(event.target.value);
+                  setObjectPage(0);
+                  setObjectJump("");
+                }}
               />
             </label>
             <div
@@ -3572,102 +3937,112 @@ export function AnnotationEditor({
               role="listbox"
               aria-label="Objects"
             >
-              {state.document.annotations.length === 0 &&
-                state.document.maskAnnotations.length === 0 && (
-                  <p>No annotations yet.</p>
-                )}
-              {state.document.annotations
-                .filter((annotation) =>
-                  (labelClassesById.get(annotation.label_class_id)?.name ?? "")
-                    .toLowerCase()
-                    .includes(objectFilter.toLowerCase()),
-                )
-                .map((annotation, index) => {
-                  const labelClass = labelClassesById.get(
-                    annotation.label_class_id,
-                  );
-                  const selected = state.selectedIds.includes(annotation.id);
-                  return (
-                    <button
-                      key={annotation.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className={`annotation-selection-row object-row ${selected ? "selected" : ""}`}
-                      onClick={() => {
-                        setMaskSelection([]);
-                        setSelection([annotation.id]);
+              {filteredObjectCount === 0 && (
+                <p>
+                  {objectFilter
+                    ? "No objects match this filter."
+                    : "No annotations yet."}
+                </p>
+              )}
+              {denseObjectRows.map(({ kind, item, position }) => {
+                const labelClass = labelClassesById.get(
+                  item.label_class_id ?? "",
+                );
+                const selected =
+                  kind === "annotation"
+                    ? selectedBoxSet.has(item.id)
+                    : selectedMaskSet.has(item.id);
+                const description =
+                  kind === "annotation"
+                    ? `Bounding box · ${Math.round(item.x_max - item.x_min)} × ${Math.round(item.y_max - item.y_min)} px`
+                    : `${item.geometry_kind === "raster_mask" ? "Brush mask" : "Polygon / Fill"}${item.area_pixels !== null ? ` · ${item.area_pixels} px²` : ""}`;
+                return (
+                  <button
+                    key={`${kind}-${item.id}`}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    aria-posinset={position + 1}
+                    aria-setsize={filteredObjectCount}
+                    className={`annotation-selection-row object-row ${selected ? "selected" : ""}`}
+                    onClick={() => {
+                      setSelection(kind === "annotation" ? [item.id] : []);
+                      setMaskSelection(kind === "mask" ? [item.id] : []);
+                    }}
+                  >
+                    <span className="object-index">{position + 1}</span>
+                    <span
+                      className="annotation-class-swatch"
+                      style={{
+                        backgroundColor: labelClass?.display_color ?? "#72dbc9",
                       }}
-                    >
-                      <span className="object-index">{index + 1}</span>
-                      <span
-                        className="annotation-class-swatch"
-                        style={{
-                          backgroundColor:
-                            labelClass?.display_color ?? "#72dbc9",
-                        }}
-                      />
-                      <span>
-                        <strong>{labelClass?.name ?? "Unknown class"}</strong>
-                        <small>
-                          Bounding box ·{" "}
-                          {Math.round(annotation.x_max - annotation.x_min)} ×{" "}
-                          {Math.round(annotation.y_max - annotation.y_min)} px
-                        </small>
-                      </span>
-                    </button>
-                  );
-                })}
-              {state.document.maskAnnotations
-                .filter((mask) =>
-                  (labelClassesById.get(mask.label_class_id ?? "")?.name ?? "")
-                    .toLowerCase()
-                    .includes(objectFilter.toLowerCase()),
-                )
-                .map((mask, index) => {
-                  const labelClass = mask.label_class_id
-                    ? labelClassesById.get(mask.label_class_id)
-                    : null;
-                  const selected = state.selectedMaskIds.includes(mask.id);
-                  const kindLabel =
-                    mask.geometry_kind === "raster_mask"
-                      ? "Brush mask"
-                      : "Polygon / Fill";
-                  return (
-                    <button
-                      key={mask.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className={`annotation-selection-row object-row ${selected ? "selected" : ""}`}
-                      onClick={() => {
-                        setSelection([]);
-                        setMaskSelection([mask.id]);
-                      }}
-                    >
-                      <span className="object-index">
-                        {state.document.annotations.length + index + 1}
-                      </span>
-                      <span
-                        className="annotation-class-swatch"
-                        style={{
-                          backgroundColor:
-                            labelClass?.display_color ?? "#72dbc9",
-                        }}
-                      />
-                      <span>
-                        <strong>{labelClass?.name ?? "Unassigned"}</strong>
-                        <small>
-                          {kindLabel}
-                          {mask.area_pixels !== null
-                            ? ` · ${mask.area_pixels} px²`
-                            : ""}
-                        </small>
-                      </span>
-                    </button>
-                  );
-                })}
+                    />
+                    <span>
+                      <strong>
+                        {labelClass?.name ??
+                          (kind === "annotation"
+                            ? "Unknown class"
+                            : "Unassigned")}
+                      </strong>
+                      <small>{description}</small>
+                    </span>
+                  </button>
+                );
+              })}
             </div>
+            {lastObjectPage > 0 && (
+              <>
+                <p className="annotation-helper" role="status">
+                  Objects {objectStart + 1}–
+                  {Math.min(
+                    objectStart + OBJECT_PAGE_SIZE,
+                    filteredObjectCount,
+                  )}{" "}
+                  of {filteredObjectCount}.
+                </p>
+                <div className="annotation-editor-inline-actions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={visibleObjectPage === 0}
+                    onClick={() => setObjectPage(visibleObjectPage - 1)}
+                  >
+                    Previous objects
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={visibleObjectPage === lastObjectPage}
+                    onClick={() => setObjectPage(visibleObjectPage + 1)}
+                  >
+                    Next objects
+                  </button>
+                </div>
+                <label>
+                  Jump to object position
+                  <input
+                    type="number"
+                    min={1}
+                    max={filteredObjectCount}
+                    step={1}
+                    value={objectJump}
+                    onChange={(event) => setObjectJump(event.target.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={!canJumpToObject}
+                  onClick={() =>
+                    setObjectPage(
+                      Math.floor((objectPosition - 1) / OBJECT_PAGE_SIZE),
+                    )
+                  }
+                >
+                  Jump to object
+                </button>
+              </>
+            )}
             <div
               className="prediction-inspector-slot"
               data-testid="prediction-inspector-slot"
@@ -3780,7 +4155,32 @@ export function AnnotationEditor({
             >
               Next image (D)
             </button>
-            <span>{dirty ? "Autosave pending" : "All changes synced"}</span>
+            <label className="annotation-active-class-control">
+              <span>Active annotation class</span>
+              <select
+                data-testid="active-annotation-class"
+                value={activeClassId ?? ""}
+                disabled={selectableLabelClasses.length === 0}
+                onChange={(event) => applyClassToSelection(event.target.value)}
+              >
+                {selectableLabelClasses.length === 0 ? (
+                  <option value="">No active classes available</option>
+                ) : (
+                  selectableLabelClasses.map((labelClass) => (
+                    <option key={labelClass.id} value={labelClass.id}>
+                      {labelClass.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+            <span
+              className={`save-chip save-${state.saveState === "storage_full" ? "error" : state.saveState}`}
+              role="status"
+              data-testid="annotation-save-state"
+            >
+              {saveStatusText}
+            </span>
             {shortcutMessage && <span role="status">{shortcutMessage}</span>}
             {samAssistMutation.error && (
               <span role="alert">{samAssistMutation.error.message}</span>
@@ -3788,23 +4188,6 @@ export function AnnotationEditor({
             {samInstallMutation.error && (
               <span role="alert">{samInstallMutation.error.message}</span>
             )}
-            <label>
-              SAM 2.1 model
-              <select
-                aria-label="SAM 2.1 model for editor shortcuts"
-                value={samModelVariant}
-                onChange={(event) => {
-                  setSamModelVariant(event.target.value);
-                  setSamPendingBox(null);
-                  setSamInstallJobId(null);
-                }}
-              >
-                <option value="tiny">Tiny</option>
-                <option value="small">Small</option>
-                <option value="base-plus">Base+</option>
-                <option value="large">Large</option>
-              </select>
-            </label>
           </div>
 
           {deployJobQuery.data && (
@@ -3843,36 +4226,35 @@ export function AnnotationEditor({
               acceptance.
             </p>
           )}
-          {fullImageLoading && (
-            <div className="rv-media-load-status" role="status">
-              <p>Loading full-resolution image...</p>
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => setFullImageRetry((value) => value + 1)}
-              >
-                Retry loading full-resolution image
-              </button>
-            </div>
-          )}
-          {fullImageFailed && (
-            <div className="rv-media-load-error" role="alert">
-              <strong>Full-resolution image could not load</strong>
-              <p>
-                {image.thumbnail_path
-                  ? "A thumbnail preview is shown. Do not verify new annotations against this preview."
-                  : "No thumbnail is available. The image cannot be reliably reviewed until the full-resolution file loads."}
-              </p>
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => setFullImageRetry((value) => value + 1)}
-              >
-                Retry full-resolution image
-              </button>
-            </div>
-          )}
           <div className="annotation-canvas-frame" ref={viewportRef}>
+            {(fullImageLoading || fullImageFailed) && (
+              <div
+                className="annotation-media-state"
+                role={fullImageLoading ? "status" : "alert"}
+              >
+                {fullImageLoading ? (
+                  <p>Loading full-resolution image...</p>
+                ) : (
+                  <>
+                    <strong>Full-resolution image could not load</strong>
+                    <p>
+                      {image.thumbnail_path
+                        ? "A thumbnail preview is shown. Do not verify new annotations against this preview."
+                        : "No thumbnail is available. The image cannot be reliably reviewed until the full-resolution file loads."}
+                    </p>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setFullImageRetry((value) => value + 1)}
+                >
+                  {fullImageLoading
+                    ? "Retry loading full-resolution image"
+                    : "Retry full-resolution image"}
+                </button>
+              </div>
+            )}
             {learningOpen && (
               <ImprovePredictionsPanel
                 projectId={project.id}
@@ -4049,17 +4431,14 @@ export function AnnotationEditor({
                     isolateSamReview &&
                     !refinement.pending
                   ) &&
-                  state.document.maskAnnotations.map((mask) => {
+                  viewportMasks.map((mask) => {
                     const labelClass = mask.label_class_id
                       ? labelClassesById.get(mask.label_class_id)
                       : null;
                     const color = labelClass?.display_color ?? "#72dbc9";
-                    const selected = state.selectedMaskIds.includes(mask.id);
+                    const selected = selectedMaskSet.has(mask.id);
 
-                    if (
-                      mask.geometry_kind === "raster_mask" &&
-                      mask.mask_path !== null
-                    ) {
+                    if (usesRasterMaskOverlay(mask)) {
                       return (
                         <image
                           key={mask.id}
@@ -4140,7 +4519,7 @@ export function AnnotationEditor({
                   </filter>
                 </defs>
                 {showPredictions &&
-                  visiblePredictions.map((proposal) => {
+                  viewportPredictions.map((proposal) => {
                     const labelClass =
                       (proposal.label_class_id
                         ? labelClassesById.get(proposal.label_class_id)
@@ -4152,7 +4531,35 @@ export function AnnotationEditor({
                       proposal.id,
                     );
                     return (
-                      <g key={`prediction-${proposal.id}`}>
+                      <g
+                        key={`prediction-${proposal.id}`}
+                        data-segmentation-proposal-id={
+                          proposal.geometry_kind === "polygon_mask" ||
+                          proposal.geometry_kind === "raster_mask"
+                            ? proposal.id
+                            : undefined
+                        }
+                      >
+                        {proposal.geometry_kind === "polygon_mask" &&
+                          proposal.polygon_json &&
+                          proposal.polygon_json.length >= 3 && (
+                            <polygon
+                              points={proposal.polygon_json
+                                .map(([x, y]) => `${x},${y}`)
+                                .join(" ")}
+                              data-testid={`proposal-polygon-${proposal.id}`}
+                              fill={
+                                selected
+                                  ? "rgba(245,197,66,.32)"
+                                  : "rgba(245,197,66,.16)"
+                              }
+                              stroke={labelClass?.display_color ?? "#f5c542"}
+                              strokeWidth={2}
+                              strokeDasharray={`${6 * strokeScale} ${4 * strokeScale}`}
+                              vectorEffect="non-scaling-stroke"
+                              pointerEvents="none"
+                            />
+                          )}
                         {proposal.geometry_kind === "raster_mask" && (
                           <image
                             href={`${predictionMaskUrl(proposal.id)}?sha=${proposal.mask_content_sha256 ?? ""}`}
@@ -4193,6 +4600,7 @@ export function AnnotationEditor({
                           y={proposal.y_min + 14 * strokeScale}
                           fill={labelClass?.display_color ?? "#f5c542"}
                           fontSize={12 * strokeScale}
+                          pointerEvents="none"
                         >
                           {`${labelClass?.name ?? proposal.predicted_label} ${proposal.confidence.toFixed(2)}`}
                         </text>
@@ -4200,11 +4608,11 @@ export function AnnotationEditor({
                     );
                   })}
                 {!hideAnnotations &&
-                  visibleAnnotations.map((annotation) => {
+                  viewportAnnotations.map((annotation) => {
                     const labelClass = labelClassesById.get(
                       annotation.label_class_id,
                     );
-                    const selected = state.selectedIds.includes(annotation.id);
+                    const selected = selectedBoxSet.has(annotation.id);
                     const highlighted = highlightedAnnotationIds.has(
                       annotation.id,
                     );
@@ -4235,6 +4643,7 @@ export function AnnotationEditor({
                           y={annotation.y_min + 14 * strokeScale}
                           fill={labelClass?.display_color ?? "#72dbc9"}
                           fontSize={12 * strokeScale}
+                          pointerEvents="none"
                         >
                           {labelClass?.name ?? annotation.label_class_id}
                         </text>

@@ -1,8 +1,9 @@
-"""Workflow-native Ultralytics pose retraining."""
+"""Workflow-native provider-neutral pose training."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from math import isfinite
 from typing import Any
 
 from sqlalchemy import select
@@ -19,18 +20,29 @@ from reefvision.db.models import (
     Project,
     TrainingRun,
     WorkflowArtifact,
+    WorkflowRun,
 )
-from reefvision.domain.errors import ValidationError
+from reefvision.domain.errors import ValidationError, WorkflowExecutionCancelled
 from reefvision.jobs.pose_training import (
     process_pose_training_job,
 )
 from reefvision.ml.dependencies import provider_spec
+from reefvision.ml.reefpose.constants import REEFPOSE_PROVIDER_VERSION
 from reefvision.ml.ultralytics_registry import (
     validate_ultralytics_training_configuration,
 )
+from reefvision.repositories.jobs import JobRepository
 from reefvision.services import (
     workflow_runtime_adapters as runtime_adapters,
 )
+from reefvision.services.pose_holdouts import protect_existing_guided_holdouts
+from reefvision.services.pose_training_exports import PoseTrainingExportService
+from reefvision.services.project_exchange_pose_training import recover_imported_pose_training
+from reefvision.services.workflow_pose_sources import (
+    resolve_frozen_pose_dataset,
+    verify_pose_dataset_separation,
+)
+from reefvision.storage.checkpoint_approvals import require_local_execution_approval
 from reefvision.storage.datasets import (
     canonical_json_sha256,
 )
@@ -38,6 +50,7 @@ from reefvision.storage.models import hash_model_file
 from reefvision.storage.projects import (
     resolve_managed_project_path,
 )
+from reefvision.storage.training import free_training_space_gib, verify_pose_checkpoint_digest
 
 PoseTrainingProcessor = Callable[
     [
@@ -53,6 +66,8 @@ POSE_TRAINING_WORKFLOW_NODE_TYPES = {
     "pose_model_training",
 }
 
+POSE_WORKFLOW_TRAINING_SNAPSHOT_SCHEMA = "pose-workflow-training-snapshot-0001"
+
 
 DEFAULT_POSE_TRAINING_CONFIG: dict[str, Any] = {
     "epochs": 50,
@@ -64,6 +79,65 @@ DEFAULT_POSE_TRAINING_CONFIG: dict[str, Any] = {
     "cache": False,
     "plots": True,
 }
+
+DEFAULT_REEFPOSE_TRAINING_CONFIG: dict[str, Any] = {
+    "epochs": 50,
+    "batch": 8,
+    "input_height": 256,
+    "input_width": 256,
+    "base_channels": 32,
+    "fpn_channels": None,
+    "learning_rate": 3e-4,
+    "weight_decay": 1e-4,
+    "heatmap_sigma": 2.0,
+    "workers": 0,
+    "gradient_clip_norm": 5.0,
+    "deterministic": True,
+}
+
+SUPPORTED_POSE_TRAINING_PROVIDERS = frozenset({"reefpose", "ultralytics"})
+
+
+def _validate_reefpose_training_configuration(configuration: dict[str, Any]) -> None:
+    unknown = sorted(set(configuration) - set(DEFAULT_REEFPOSE_TRAINING_CONFIG))
+    if unknown:
+        raise ValidationError("Unsupported ReefPose training configuration: " + ", ".join(unknown))
+    integer_fields = ("epochs", "batch", "input_height", "input_width", "base_channels", "workers")
+    for name in integer_fields:
+        value = configuration[name]
+        minimum = 0 if name == "workers" else 1
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise ValidationError(f"ReefPose training field {name} must be an integer >= {minimum}")
+    for name in ("input_height", "input_width"):
+        if int(configuration[name]) % 32:
+            raise ValidationError(f"ReefPose training field {name} must be divisible by 32")
+    fpn_channels = configuration["fpn_channels"]
+    if fpn_channels is not None and (
+        isinstance(fpn_channels, bool) or not isinstance(fpn_channels, int) or fpn_channels < 4
+    ):
+        raise ValidationError(
+            "ReefPose training field fpn_channels must be null or an integer >= 4"
+        )
+    for name in ("learning_rate", "heatmap_sigma"):
+        value = configuration[name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) <= 0:
+            raise ValidationError(f"ReefPose training field {name} must be positive")
+    weight_decay = configuration["weight_decay"]
+    if (
+        isinstance(weight_decay, bool)
+        or not isinstance(weight_decay, (int, float))
+        or float(weight_decay) < 0
+    ):
+        raise ValidationError("ReefPose training field weight_decay cannot be negative")
+    gradient_clip_norm = configuration["gradient_clip_norm"]
+    if gradient_clip_norm is not None and (
+        isinstance(gradient_clip_norm, bool)
+        or not isinstance(gradient_clip_norm, (int, float))
+        or float(gradient_clip_norm) <= 0
+    ):
+        raise ValidationError("ReefPose training field gradient_clip_norm must be null or positive")
+    if not isinstance(configuration["deterministic"], bool):
+        raise ValidationError("ReefPose training field deterministic must be a boolean")
 
 
 def _single_payload(
@@ -109,42 +183,6 @@ def _optional_payload(
     return dict(artifacts[0].payload_json or {})
 
 
-def _pose_dataset(
-    session: Session,
-    *,
-    project_id: str,
-    payload: dict[str, Any],
-    role: str,
-) -> PoseTrainingDataset:
-    payload_project = payload.get("project_id")
-
-    if payload_project is not None and str(payload_project) != project_id:
-        raise ValidationError(f"Pose {role} dataset belongs to another project")
-
-    dataset_id = str(payload.get("dataset_id") or "")
-
-    if not dataset_id:
-        raise ValidationError(f"Pose {role} dataset artifact is missing dataset_id")
-
-    dataset = session.get(
-        PoseTrainingDataset,
-        dataset_id,
-    )
-
-    if dataset is None or dataset.project_id != project_id:
-        raise ValidationError(f"Pose {role} dataset does not belong to this project")
-
-    if dataset.status != "complete":
-        raise ValidationError(f"Pose {role} dataset must be complete")
-
-    advertised_manifest = str(payload.get("manifest_sha256") or "")
-
-    if advertised_manifest and advertised_manifest != dataset.manifest_sha256:
-        raise ValidationError(f"Pose {role} dataset manifest no longer matches persisted truth")
-
-    return dataset
-
-
 def _seed_pose_model(
     session: Session,
     settings: Settings,
@@ -152,6 +190,7 @@ def _seed_pose_model(
     project_id: str,
     payload: dict[str, Any],
     dataset: PoseTrainingDataset,
+    provider_id: str = "ultralytics",
 ) -> ModelRegistration:
     model_id = str(payload.get("model_id") or "")
 
@@ -166,8 +205,8 @@ def _seed_pose_model(
     if model is None or model.project_id != project_id:
         raise ValidationError("Pose retraining seed does not belong to this project")
 
-    if model.purpose != "detector" or model.task != "pose" or model.provider_name != "ultralytics":
-        raise ValidationError("Pose retraining seed must be a registered Ultralytics pose model")
+    if model.purpose != "detector" or model.task != "pose" or model.provider_name != provider_id:
+        raise ValidationError(f"Pose retraining seed must be a registered {provider_id} pose model")
 
     binding = session.get(
         PoseModelSchemaBinding,
@@ -204,6 +243,7 @@ def _seed_pose_model(
 
     if actual_sha != model.sha256:
         raise ValidationError("Pose retraining seed checkpoint checksum changed")
+    require_local_execution_approval(settings, model, checkpoint)
 
     return model
 
@@ -223,6 +263,7 @@ def _completed_workflow_pose_training_run(
     precision: str,
     random_seed: int | None,
     training_config: dict[str, Any],
+    provider_id: str,
 ) -> TrainingRun | None:
     """Find completed child science created by this exact workflow node."""
 
@@ -260,8 +301,12 @@ def _completed_workflow_pose_training_run(
         ):
             raise ValidationError("Recovered pose-training node dataset identity changed")
 
+        recover_imported_pose_training(session, candidate)
         if candidate.split_manifest_sha256 != split_manifest_sha256:
             raise ValidationError("Recovered pose-training node split manifest changed")
+
+        if candidate.provider_id != provider_id:
+            raise ValidationError("Recovered pose-training node provider changed")
 
         if candidate.initial_checkpoint_model_id != (
             seed_model.id if seed_model else None
@@ -315,11 +360,45 @@ def _reused_pose_training_result(
         raise ValidationError("Recovered pose training checkpoint is missing")
 
     checkpoint_sha256, checkpoint_size = hash_model_file(checkpoint)
+    verify_pose_checkpoint_digest(
+        run.artifact_manifest_json or {}, run.result_checkpoint_path, checkpoint_sha256
+    )
 
     experiment = session.scalar(
         select(ExperimentRecord).where(ExperimentRecord.training_run_id == run.id)
     )
+    snapshot = run.draft_snapshot_json or {}
+    requires_experiment = (
+        snapshot.get("schema_version") == POSE_WORKFLOW_TRAINING_SNAPSHOT_SCHEMA
+        or "pose_training_dataset_manifest_sha256" in snapshot
+    )
+    if experiment is None:
+        # Historical snapshots without a frozen manifest pin may lack this record.
+        if requires_experiment:
+            raise ValidationError("Recovered pose-training experiment registry record is missing")
+    elif (
+        experiment.project_id != run.project_id
+        or experiment.dataset_version_id != run.dataset_version_id
+        or experiment.dataset_manifest_sha256 != run.dataset_manifest_sha256
+        or experiment.split_manifest_sha256 != run.split_manifest_sha256
+        or experiment.task != run.task
+        or experiment.provider_id != run.provider_id
+        or experiment.architecture != run.architecture
+        or (
+            requires_experiment
+            and (
+                experiment.summary_metrics_json != run.metrics_json
+                or experiment.comparison_warnings_json != run.warnings_json
+                or experiment.artifact_manifest_json != run.artifact_manifest_json
+            )
+        )
+    ):
+        raise ValidationError("Recovered pose-training experiment provenance changed")
 
+    if validation_dataset is not None:
+        PoseTrainingExportService(session, settings).verify_completed_frame_separation(
+            dataset.id, validation_dataset.id, run.artifact_manifest_json or {}
+        )
     validation_mode = str(dict(run.evaluation_config_json or {}).get("validation_mode") or "none")
 
     return {
@@ -380,9 +459,10 @@ def create_pose_workflow_training_result(
     validation_dataset_payload: dict[str, Any] | None = None,
     workflow_run_id: str | None = None,
     workflow_node_run_id: str | None = None,
+    guided_request: dict[str, Any] | None = None,
     processor: PoseTrainingProcessor = process_pose_training_job,
 ) -> dict[str, Any]:
-    """Execute real Ultralytics pose retraining from immutable verified truth."""
+    """Execute real provider-native pose training from immutable verified truth."""
 
     project = session.get(
         Project,
@@ -392,7 +472,7 @@ def create_pose_workflow_training_result(
     if project is None:
         raise ValidationError("Pose training project was not found")
 
-    dataset = _pose_dataset(
+    dataset = resolve_frozen_pose_dataset(
         session,
         project_id=project_id,
         payload=dataset_payload,
@@ -400,7 +480,7 @@ def create_pose_workflow_training_result(
     )
 
     validation_dataset = (
-        _pose_dataset(
+        resolve_frozen_pose_dataset(
             session,
             project_id=project_id,
             payload=(validation_dataset_payload or {}),
@@ -409,17 +489,6 @@ def create_pose_workflow_training_result(
         if validation_dataset_payload is not None
         else None
     )
-
-    if validation_dataset is not None and validation_dataset.id == dataset.id:
-        raise ValidationError("Pose validation dataset must be distinct from the training dataset")
-
-    if (
-        validation_dataset is not None
-        and validation_dataset.pose_schema_content_hash != dataset.pose_schema_content_hash
-    ):
-        raise ValidationError(
-            "Pose validation dataset must use the same landmark schema as training truth"
-        )
 
     require_validation = bool(
         parameters.get(
@@ -432,6 +501,17 @@ def create_pose_workflow_training_result(
         raise ValidationError(
             "This pose retraining configuration requires a separate frozen validation dataset"
         )
+    if validation_dataset is not None:
+        verify_pose_dataset_separation(session, dataset, validation_dataset)
+    if guided_request is None:
+        partitions = {"training": dataset}
+        if validation_dataset is not None:
+            partitions["validation"] = validation_dataset
+        protect_existing_guided_holdouts(session, settings, project_id, partitions)
+
+    provider_id = str(parameters.get("provider_id") or "ultralytics").strip().casefold()
+    if provider_id not in SUPPORTED_POSE_TRAINING_PROVIDERS:
+        raise ValidationError("Pose training provider_id must be reefpose or ultralytics")
 
     initialization_mode = str(
         parameters.get("initialization_mode")
@@ -448,6 +528,7 @@ def create_pose_workflow_training_result(
             project_id=project_id,
             payload=initial_model_payload or {},
             dataset=dataset,
+            provider_id=provider_id,
         )
         if initialization_mode == "registered_model"
         else None
@@ -480,22 +561,38 @@ def create_pose_workflow_training_result(
     ):
         raise ValidationError("Pose training_config must be an object")
 
-    training_config = {
-        **DEFAULT_POSE_TRAINING_CONFIG,
-        **dict(supplied_config),
-    }
+    if provider_id == "ultralytics":
+        training_config = {
+            **DEFAULT_POSE_TRAINING_CONFIG,
+            **dict(supplied_config),
+        }
+        # ReefVision controls this from the explicit validation input.
+        training_config["val"] = validation_dataset is not None
+        validate_ultralytics_training_configuration(
+            task="pose",
+            mode="train",
+            parameters=training_config,
+            search_space=[],
+            expected_ultralytics_version=(provider_spec("ultralytics").provider_version),
+            settings=settings,
+        )
+    else:
+        training_config = {
+            **DEFAULT_REEFPOSE_TRAINING_CONFIG,
+            **dict(supplied_config),
+        }
+        if guided_request is not None and seed_model is not None:
+            from reefvision.ml.reefpose.checkpoints import load_checkpoint
 
-    # ReefVision controls this from the explicit validation input.
-    training_config["val"] = validation_dataset is not None
-
-    validate_ultralytics_training_configuration(
-        task="pose",
-        mode="train",
-        parameters=training_config,
-        search_space=[],
-        expected_ultralytics_version=(provider_spec("ultralytics").provider_version),
-        settings=settings,
-    )
+            # Read the actual native architecture for older registrations as well.
+            path = resolve_managed_project_path(settings, seed_model.managed_path)
+            native_config = load_checkpoint(path, device="cpu").model.config
+            for field in ("input_height", "input_width", "base_channels", "fpn_channels"):
+                value = getattr(native_config, field)
+                if field in supplied_config and supplied_config[field] != value:
+                    raise ValidationError(f"Guided seed checkpoint requires {field}={value}")
+                training_config[field] = value
+        _validate_reefpose_training_configuration(training_config)
 
     epochs = int(
         training_config.get(
@@ -529,13 +626,20 @@ def create_pose_workflow_training_result(
 
     metadata = dict(seed_model.metadata_json or {}) if seed_model else {}
 
+    default_architecture = "reefpose-s" if provider_id == "reefpose" else "yolo11n-pose.yaml"
     architecture = str(
         parameters.get("architecture")
         or metadata.get("source_architecture")
-        or (seed_model.source_filename if seed_model else "yolo11n-pose.yaml")
+        or (seed_model.source_filename if seed_model else default_architecture)
     ).strip()
 
-    if seed_model is None and architecture not in {f"yolo11{scale}-pose.yaml" for scale in "nslmx"}:
+    if provider_id == "reefpose" and architecture != "reefpose-s":
+        raise ValidationError("ReefPose training requires architecture reefpose-s")
+    if (
+        provider_id == "ultralytics"
+        and seed_model is None
+        and architecture not in {f"yolo11{scale}-pose.yaml" for scale in "nslmx"}
+    ):
         raise ValidationError("Random pose training requires a YOLO11 n/s/m/l/x pose architecture")
 
     run_name = str(parameters.get("run_name") or "workflow-pose-retrain").strip()
@@ -577,6 +681,7 @@ def create_pose_workflow_training_result(
         precision=precision,
         random_seed=random_seed,
         training_config=(training_config),
+        provider_id=provider_id,
     )
 
     if existing_completed_run is not None:
@@ -590,6 +695,41 @@ def create_pose_workflow_training_result(
             workflow_node_run_id=(workflow_node_run_id),
         )
 
+    resource_limits = parameters.get("resource_limits")
+    if resource_limits is None:
+        resource_limits = {}
+    if not isinstance(resource_limits, dict):
+        raise ValidationError("Pose training resource_limits must be an object")
+    disk_budget = resource_limits.get("max_disk_usage_gb", 0)
+    try:
+        required_gib = float(disk_budget)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise ValidationError(
+            "Pose training disk budget must be a finite nonnegative number"
+        ) from error
+    if isinstance(disk_budget, bool) or not isfinite(required_gib) or required_gib < 0:
+        raise ValidationError("Pose training disk budget must be a finite nonnegative number")
+    try:
+        free_gib = free_training_space_gib(settings.resolved_data_dir)
+    except OSError as error:
+        raise ValidationError(
+            "Could not verify the available disk space for pose training"
+        ) from error
+    if free_gib <= 0 or free_gib < required_gib:
+        raise ValidationError(
+            "Requested pose training disk budget exceeds the available disk space "
+            "in the ReefVision data directory"
+        )
+
+    # Publish the training and job together while the parent's Cancel action is serialized.
+    parent_job_id = session.scalar(
+        select(WorkflowRun.job_id).where(WorkflowRun.id == workflow_run_id)
+    )
+    if parent_job_id is not None:
+        parent_job = JobRepository(session).get_for_update(parent_job_id)
+        if parent_job is not None and parent_job.status in {"cancel_requested", "cancelled"}:
+            raise WorkflowExecutionCancelled("Workflow was cancelled before pose training started")
+
     run = TrainingRun(
         project_id=project_id,
         draft_id=None,
@@ -598,7 +738,7 @@ def create_pose_workflow_training_result(
         split_manifest_sha256=(split_manifest_sha256),
         task="pose",
         catalog_model_id=None,
-        provider_id="ultralytics",
+        provider_id=provider_id,
         architecture=architecture,
         initial_checkpoint_source=("registered_model" if seed_model else "scratch"),
         initial_checkpoint_model_id=(seed_model.id if seed_model else None),
@@ -608,7 +748,11 @@ def create_pose_workflow_training_result(
             else f"builtin_architecture:{architecture}"
         ),
         resolved_model_checksum=(seed_model.sha256 if seed_model else None),
-        parameter_registry_version=(provider_spec("ultralytics").provider_version),
+        parameter_registry_version=(
+            REEFPOSE_PROVIDER_VERSION
+            if provider_id == "reefpose"
+            else provider_spec(provider_id).provider_version
+        ),
         selected_preset=None,
         installation_state="ready",
         device=device,
@@ -620,17 +764,17 @@ def create_pose_workflow_training_result(
         training_config_json=(training_config),
         tuning_config_json={"mode": "disabled"},
         evaluation_config_json={"validation_mode": (split_manifest["validation_mode"])},
-        resource_limits_json=dict(parameters.get("resource_limits") or {}),
+        resource_limits_json=resource_limits,
         preflight_report_json={
             "status": "ready_with_warnings" if warning_list else "ready",
             "warnings": warning_list,
             "task": "pose",
-            "provider_id": "ultralytics",
+            "provider_id": provider_id,
             "truth_policy": ("scientist_verified_only"),
             "validation_mode": (split_manifest["validation_mode"]),
         },
         draft_snapshot_json={
-            "schema_version": ("pose-workflow-training-snapshot-0001"),
+            "schema_version": POSE_WORKFLOW_TRAINING_SNAPSHOT_SCHEMA,
             "pose_training_dataset_id": (dataset.id),
             "pose_training_dataset_manifest_sha256": (dataset.manifest_sha256),
             "pose_validation_dataset_id": (
@@ -682,7 +826,8 @@ def create_pose_workflow_training_result(
             "pose_validation_dataset_id": (
                 validation_dataset.id if validation_dataset is not None else None
             ),
-            "created_by_workflow": True,
+            **({"guided_reefpose": guided_request} if guided_request is not None else {}),
+            "created_by_workflow": guided_request is None,
             "workflow_run_id": (workflow_run_id),
             "workflow_node_run_id": (workflow_node_run_id),
         },
@@ -698,6 +843,9 @@ def create_pose_workflow_training_result(
     run.job_id = job.id
 
     session.commit()
+
+    if guided_request is not None:
+        return {"training_run_id": run.id, "training_job_id": job.id}
 
     child_factory = sessionmaker(
         bind=session.get_bind(),
@@ -722,16 +870,23 @@ def create_pose_workflow_training_result(
         run.id,
     )
 
-    if not processed or refreshed_job is None or refreshed_run is None:
+    if refreshed_job is None or refreshed_run is None:
         raise ValidationError("Pose training child job did not complete")
 
     job = refreshed_job
     run = refreshed_run
 
+    if job.status == "cancelled":
+        raise WorkflowExecutionCancelled(
+            run.error_message or job.error_message or "Pose training was cancelled"
+        )
     if job.status != "succeeded" or run.status != "completed":
         detail = run.error_message or job.error_message or (f"job={job.status}, run={run.status}")
 
         raise ValidationError("Pose training child job failed: " + detail)
+
+    if not processed:
+        raise ValidationError("Pose training child processor did not report completion")
 
     if not run.result_checkpoint_path:
         raise ValidationError("Completed pose training did not produce a checkpoint")
@@ -745,6 +900,9 @@ def create_pose_workflow_training_result(
         raise ValidationError("Completed pose training checkpoint is missing")
 
     checkpoint_sha256, checkpoint_size = hash_model_file(checkpoint)
+    verify_pose_checkpoint_digest(
+        run.artifact_manifest_json or {}, run.result_checkpoint_path, checkpoint_sha256
+    )
 
     experiment = session.scalar(
         select(ExperimentRecord).where(ExperimentRecord.training_run_id == run.id)
@@ -850,7 +1008,9 @@ def execute_pose_training_dataset_adapter(
     parameters: dict[str, Any],
     inputs: dict[str, list[WorkflowArtifact]],
 ) -> list[dict[str, Any]]:
-    dataset = _pose_dataset(session, project_id=project_id, payload=parameters, role="training")
+    dataset = resolve_frozen_pose_dataset(
+        session, project_id=project_id, payload=parameters, role="training"
+    )
     return [
         {
             "port_id": "dataset",

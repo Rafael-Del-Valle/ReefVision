@@ -55,6 +55,7 @@ describe("runtime", () => {
     expect(invoke).toHaveBeenCalledWith("desktop_context");
     expect(globalThis.fetch).toHaveBeenCalledWith(
       "http://127.0.0.1:40123/api/v1/health",
+      { cache: "no-store", signal: expect.any(AbortSignal) },
     );
     expect(getApiBaseUrl()).toBe("http://127.0.0.1:40123/api/v1");
     expect(getRuntimeContext()).toEqual({
@@ -82,5 +83,37 @@ describe("runtime", () => {
     );
     await vi.advanceTimersByTimeAsync(15_500);
     await rejection;
+  });
+
+  it("ends a stalled startup health request and allows a fresh attempt", async () => {
+    vi.useFakeTimers();
+    window.__TAURI_INTERNALS__ = {};
+    vi.mocked(invoke).mockResolvedValue({
+      apiBaseUrl: "http://127.0.0.1:40123/api/v1",
+      dataDir: "",
+      desktopMode: true,
+    });
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(
+        (_url, options) =>
+          new Promise((_resolve, reject) =>
+            options?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            ),
+          ),
+      );
+    const result = initializeRuntime().then(
+      () => "ready",
+      (error: Error) => error.message,
+    );
+    await vi.advanceTimersByTimeAsync(15_500);
+    expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(await result).toContain("could not reach its local desktop API");
+    fetchMock.mockResolvedValue(jsonResponse({ status: "ok" }));
+    await initializeRuntime();
+    expect(getRuntimeContext().desktopMode).toBe(true);
   });
 });

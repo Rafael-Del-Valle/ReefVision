@@ -2,11 +2,18 @@ param(
     [string]$TargetTriple = 'x86_64-pc-windows-msvc',
     [string]$InstallerDirectory = '',
     [string]$ExpectedVersion = '',
+    [string]$ExpectedSignerThumbprint,
     [switch]$KeepExtracted
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'lib/artifact-sha256.ps1')
+if ($ExpectedSignerThumbprint) {
+    if ($ExpectedSignerThumbprint -notmatch '^[a-fA-F0-9]{40}$') { throw 'Expected an exact public signer thumbprint.' }
+    . (Join-Path $PSScriptRoot 'lib/windows-signing.ps1')
+    $SignTool = (Get-Command signtool.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
 
 $RepositoryRoot = Split-Path -Parent $PSScriptRoot
 if (-not $InstallerDirectory) {
@@ -27,9 +34,9 @@ if (-not $ExpectedVersion) {
 }
 $MsiDatabase = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($Msi.FullName, 0)
 $VersionView = $MsiDatabase.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductVersion'")
-$VersionView.Execute()
+$null = $VersionView.Execute()
 $ProductVersion = $VersionView.Fetch().StringData(1)
-$VersionView.Close()
+$null = $VersionView.Close()
 if ($ProductVersion -ne $ExpectedVersion) {
     throw "MSI ProductVersion $ProductVersion does not match expected $ExpectedVersion."
 }
@@ -41,10 +48,9 @@ foreach ($Cab in $CabFiles) {
 }
 
 $Token = [Guid]::NewGuid().ToString('N').Substring(0, 8)
-$SystemDrive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
-$ExtractRoot = Join-Path $SystemDrive "rv1-$Token"
-$SelfTestData = Join-Path $SystemDrive "rvd-$Token"
-$MsiLog = Join-Path $env:TEMP "reefvision-msi-$Token.log"
+$Scratch = [IO.Path]::GetFullPath($env:TEMP)
+$ExtractRoot = Join-Path $Scratch "rv1-$Token"
+$SelfTestData = Join-Path $Scratch "rvd-$Token"
 $SidecarLog = Join-Path $env:TEMP "reefvision-sidecar-$Token.log"
 
 function Show-Tail {
@@ -67,38 +73,53 @@ try {
             Write-Host "  $($_.Name) ($([Math]::Round($_.Length / 1MB, 2)) MiB)"
         }
     }
-    Write-Host "Administrative extraction root: $ExtractRoot"
-
-    $MsiProcess = Start-Process -FilePath 'msiexec.exe' -ArgumentList @(
-        '/a',
-        $Msi.FullName,
-        '/qn',
-        "TARGETDIR=$ExtractRoot",
-        '/L*v',
-        $MsiLog
-    ) -Wait -PassThru -WindowStyle Hidden
-    $MsiExitCode = $MsiProcess.ExitCode
-    if ($MsiExitCode -notin @(0, 3010)) {
-        Show-Tail -Path $MsiLog
-        throw "Windows Installer administrative extraction failed with exit code $MsiExitCode."
+    # Read the files directly. Do not invoke Windows Installer execute sequences
+    # or run WebView2 setup on a manufacturing machine.
+    Write-Host "Read-only WiX extraction root: $ExtractRoot"
+    foreach ($library in @('WindowsInstaller', 'WindowsInstaller.Package', 'Compression', 'Compression.Cab')) {
+        Add-Type -Path (Join-Path $env:LOCALAPPDATA "tauri/WixTools314/Microsoft.Deployment.$library.dll")
     }
-
+    $package = [Microsoft.Deployment.WindowsInstaller.Package.InstallPackage]::new(
+        $Msi.FullName, [Microsoft.Deployment.WindowsInstaller.DatabaseOpenMode]::ReadOnly,
+        $InstallerDirectory, $ExtractRoot
+    )
+    try {
+        $count = $package.Files.Keys.Count
+        foreach ($entry in $package.Files.Values) {
+            foreach ($name in @($entry.SourcePath, $entry.TargetPath)) {
+                $full = [IO.Path]::GetFullPath([IO.Path]::Combine($ExtractRoot, $name))
+                if (!$full.StartsWith($ExtractRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw 'An MSI file would leave the verification directory.'
+                }
+            }
+        }
+        $package.ExtractFiles()
+    } finally {
+        $package.Dispose()
+    }
     $ExtractedFiles = @(Get-ChildItem -Path $ExtractRoot -Recurse -File)
-    if ($ExtractedFiles.Count -eq 0) {
-        throw 'MSI extraction completed without producing files.'
+    if ($ExtractedFiles.Count -eq 0 -or $ExtractedFiles.Count -ne $count) {
+        throw 'MSI extraction file count mismatch.'
     }
 
-    $DesktopExe = @($ExtractedFiles | Where-Object { $_.Name -ieq 'ReefVision.exe' }) | Select-Object -First 1
-    if (-not $DesktopExe) {
-        throw 'Extracted MSI does not contain ReefVision.exe.'
+    $DesktopCandidates = @($ExtractedFiles | Where-Object {
+        $_.Name -ieq 'ReefVision.exe' -and
+        (Test-Path -LiteralPath (Join-Path $_.DirectoryName 'backend\reefvision-api\reefvision-api.exe') -PathType Leaf)
+    })
+    if ($DesktopCandidates.Count -ne 1) {
+        throw 'Extracted MSI must contain one primary ReefVision.exe beside its backend directory.'
     }
+    $DesktopExe = $DesktopCandidates[0]
     $DesktopVersion = $DesktopExe.VersionInfo.ProductVersion
     if ($DesktopVersion -notin @($ExpectedVersion, "$ExpectedVersion.0")) {
         throw "Desktop version $DesktopVersion does not match expected $ExpectedVersion."
     }
-    $SidecarExe = @($ExtractedFiles | Where-Object { $_.Name -ieq 'reefvision-api.exe' }) | Select-Object -First 1
-    if (-not $SidecarExe) {
-        throw 'Extracted MSI does not contain reefvision-api.exe.'
+    $SidecarExe = Get-Item -LiteralPath (Join-Path $DesktopExe.DirectoryName 'backend\reefvision-api\reefvision-api.exe')
+    if ($ExpectedSignerThumbprint) {
+        $console = Join-Path $DesktopExe.DirectoryName 'automation/reefvision.exe'
+        foreach ($binary in @($DesktopExe.FullName, $SidecarExe.FullName, $console)) {
+            Assert-ReefVisionArtifactSignature $binary $ExpectedSignerThumbprint $SignTool
+        }
     }
     $ModelCatalog = @($ExtractedFiles | Where-Object { $_.Name -ieq 'model_catalog.json' }) | Select-Object -First 1
     if (-not $ModelCatalog) {
@@ -155,8 +176,8 @@ try {
     $SidecarProcess = Start-Process -FilePath $SidecarExe.FullName -ArgumentList @(
         '--self-test',
         '--safe-mode',
-        '--data-dir', $SelfTestData,
-        '--log-file', $SidecarLog
+        '--data-dir', ('"{0}"' -f $SelfTestData),
+        '--log-file', ('"{0}"' -f $SidecarLog)
     ) -Wait -PassThru -WindowStyle Hidden
     if ($SidecarProcess.ExitCode -ne 0) {
         Show-Tail -Path $SidecarLog
@@ -182,6 +203,36 @@ try {
     if ([int]$SelfTestResult.openapi_path_count -le 0) {
         throw "Packaged API self-test reported no OpenAPI paths."
     }
+    if ([version]$ExpectedVersion -ge [version]'2.0.0') {
+        $WasmtimeVersion = [string]$SelfTestResult.wasmtime_runtime_version
+        if ($WasmtimeVersion -cne '51.0.0') {
+            throw "Packaged API self-test did not execute the pinned Wasmtime runtime."
+        }
+        $RuntimeRoot = Join-Path $SidecarExe.DirectoryName '_internal'
+        foreach ($relativePath in @(
+            'wasmtime\win32-x86_64\_wasmtime.dll',
+            "wasmtime-$WasmtimeVersion.dist-info\METADATA",
+            "wasmtime-$WasmtimeVersion.dist-info\licenses\LICENSE"
+        )) {
+            $RuntimeFile = Get-Item -LiteralPath (Join-Path $RuntimeRoot $relativePath)
+            if ($RuntimeFile.PSIsContainer -or $RuntimeFile.Length -le 0) {
+                throw "Packaged Wasmtime runtime file is missing or empty: $relativePath"
+            }
+            $RuntimeHash = Get-ReefVisionArtifactSha256 -Path $RuntimeFile.FullName
+            Write-Host "Wasmtime $relativePath SHA-256: $RuntimeHash"
+        }
+        $AutomationConsole = Join-Path $DesktopExe.DirectoryName 'automation\reefvision.exe'
+        $AutomationSdkDirectory = Join-Path $DesktopExe.DirectoryName 'automation\sdk'
+        $AutomationSdkWheels = @(Get-ChildItem -LiteralPath $AutomationSdkDirectory -File -Filter '*.whl')
+        if (-not (Test-Path -LiteralPath $AutomationConsole -PathType Leaf) -or $AutomationSdkWheels.Count -ne 1) {
+            throw 'Extracted MSI must contain the separate Windows console and exactly one offline SDK wheel.'
+        }
+        & $AuditPython (Join-Path $PSScriptRoot 'build-automation-sdk-wheel.py') --verify-wheel $AutomationSdkWheels[0].FullName
+        if ($LASTEXITCODE -ne 0) { throw 'The packaged offline SDK wheel differs from the canonical package.' }
+        . (Join-Path $PSScriptRoot 'lib/windows-automation-acceptance.ps1')
+        Invoke-ReefVisionPackagedAutomationProof -ConsolePath $AutomationConsole `
+            -Scratch (Join-Path $SelfTestData 'automation-proof') -ExpectedVersion $ExpectedVersion
+    }
 
     $DatabaseFiles = @(Get-ChildItem -Path $SelfTestData -Recurse -File | Where-Object {
         $_.Extension -in @('.db', '.sqlite', '.sqlite3')
@@ -200,7 +251,7 @@ finally {
     if (-not $KeepExtracted) {
         foreach ($cleanupPath in @($ExtractRoot, $SelfTestData)) {
             $resolvedCleanupPath = [System.IO.Path]::GetFullPath($cleanupPath)
-            if ($resolvedCleanupPath -notin @((Join-Path $SystemDrive "rv1-$Token"), (Join-Path $SystemDrive "rvd-$Token"))) {
+            if ($resolvedCleanupPath -notin @((Join-Path $Scratch "rv1-$Token"), (Join-Path $Scratch "rvd-$Token"))) {
                 throw "Refusing cleanup outside the generated verification directories: $resolvedCleanupPath"
             }
         }

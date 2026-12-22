@@ -26,6 +26,7 @@ from reefvision.ml.optional_transformers_runtime import (
     OPTIONAL_MODEL_SPECS,
     ensure_optional_model,
     optional_model_status,
+    prepare_inference_model,
     resolve_torch_device,
 )
 from reefvision.ml.providers import mask_to_box
@@ -399,7 +400,7 @@ class AdvancedProviderExecutionService:
             "SAM2 stage=weights_loaded elapsed=%.2fs",
             time.perf_counter() - started,
         )
-        model = model.to(device).eval()
+        model = prepare_inference_model(model, device)
         SAM2_RUNTIME_LOG.info(
             "SAM2 stage=model_ready elapsed=%.2fs device=%s",
             time.perf_counter() - started,
@@ -532,13 +533,15 @@ class AdvancedProviderExecutionService:
         )
         try:
             import torch
-            from transformers import AutoModelForVision2Seq, AutoProcessor
+            from transformers import AutoModelForImageTextToText, AutoProcessor
         except Exception as exc:
             raise ValidationError(f"SmolVLM runtime is unavailable: {exc}") from exc
         device = resolve_torch_device(request.device)
         processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)  # type: ignore[no-untyped-call]
-        model = AutoModelForVision2Seq.from_pretrained(model_path, local_files_only=True).to(device)  # type: ignore[no-untyped-call]
-        model.eval()
+        # AutoModel resolves the concrete generation interface from the local model configuration.
+        model: Any = prepare_inference_model(
+            AutoModelForImageTextToText.from_pretrained(model_path, local_files_only=True), device
+        )
         messages = [
             {
                 "role": "user",

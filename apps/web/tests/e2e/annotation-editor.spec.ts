@@ -1,6 +1,6 @@
+import { mountBuiltApp } from "./mountBuiltApp";
+import { openProjectTool } from "./workspaceNavigation";
 import { expect, test } from "@playwright/test";
-import { readFile, readdir } from "node:fs/promises";
-import path from "node:path";
 
 const pngBytes = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WHdCkUAAAAASUVORK5CYII=",
@@ -68,40 +68,6 @@ const baseImage = {
   created_at: "2026-07-08T00:00:00Z",
   updated_at: "2026-07-08T00:00:00Z",
 };
-
-async function mountBuiltApp(page: Parameters<typeof test>[0]["page"]) {
-  const assetDirectory = path.resolve("dist/assets");
-  const assets = await readdir(assetDirectory);
-  const scriptName = assets.find(
-    (name) => name.startsWith("index-") && name.endsWith(".js"),
-  );
-  const styleName = assets.find((name) => name.endsWith(".css"));
-  if (!scriptName || !styleName) {
-    throw new Error("Vite build assets are missing");
-  }
-  const [script, style] = await Promise.all([
-    readFile(path.join(assetDirectory, scriptName), "utf8"),
-    readFile(path.join(assetDirectory, styleName), "utf8"),
-  ]);
-  await page.route("http://127.0.0.1:8000/", async (route) => {
-    await route.fulfill({
-      contentType: "text/html",
-      body: '<main id="root"></main>',
-    });
-  });
-  await page.goto("http://127.0.0.1:8000/");
-  const packageMetadata = JSON.parse(
-    await readFile(path.resolve("package.json"), "utf8"),
-  ) as { version: string };
-  await page.evaluate((version) => {
-    window.localStorage.setItem(
-      `reefvision.onboarding.dismissed.${version}`,
-      "true",
-    );
-  }, packageMetadata.version);
-  await page.addStyleTag({ content: style });
-  await page.addScriptTag({ content: script, type: "module" });
-}
 
 test("stores source-image coordinates correctly after zooming and reloads saved boxes", async ({
   page,
@@ -233,7 +199,8 @@ test("stores source-image coordinates correctly after zooming and reloads saved 
 
   await mountBuiltApp(page);
   await page.getByRole("button", { name: /CPT Coral Study/ }).click();
-  await page.getByRole("button", { name: "Annotate" }).click();
+  await openProjectTool(page, "Media", "Images & annotation");
+  await page.getByRole("button", { name: "Annotate", exact: true }).click();
   await expect(
     page
       .getByTestId("annotation-editor")
@@ -423,7 +390,8 @@ test("stores source-image coordinates correctly after zooming and reloads saved 
 
   await mountBuiltApp(page);
   await page.getByRole("button", { name: /CPT Coral Study/ }).click();
-  await page.getByRole("button", { name: "Annotate" }).click();
+  await openProjectTool(page, "Media", "Images & annotation");
+  await page.getByRole("button", { name: "Annotate", exact: true }).click();
 
   await expect(
     page.getByTestId("annotation-canvas").getByTestId(`annotation-${savedId}`),
@@ -567,7 +535,8 @@ test("keeps unsaved boxes visible after a failed save and allows retry", async (
 
   await mountBuiltApp(page);
   await page.getByRole("button", { name: /CPT Coral Study/ }).click();
-  await page.getByRole("button", { name: "Annotate" }).click();
+  await openProjectTool(page, "Media", "Images & annotation");
+  await page.getByRole("button", { name: "Annotate", exact: true }).click();
   await page.getByRole("button", { name: "Box tool" }).click();
   await expect(page.getByTestId("annotation-canvas")).toHaveClass(/tool-box/);
 
@@ -664,14 +633,21 @@ test("keeps unsaved boxes visible after a failed save and allows retry", async (
 });
 
 test("renders and selects from a 1500-annotation image", async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 768 });
   const annotations = Array.from({ length: 1500 }, (_, index) => ({
     id: `annotation-${index + 1}`,
     image_id: baseImage.id,
     label_class_id: index % 2 === 0 ? "class-1" : "class-2",
-    x_min: (index % 30) * 40,
-    y_min: Math.floor(index / 30) * 20,
-    x_max: (index % 30) * 40 + 24,
-    y_max: Math.floor(index / 30) * 20 + 16,
+    // Use the empty band below the grid so the test label overlaps its box
+    // at fit on narrow desktops, regardless of the platform's font metrics.
+    ...(index === 0
+      ? { x_min: 40, y_min: 1040, x_max: 280, y_max: 1152 }
+      : {
+          x_min: (index % 30) * 40,
+          y_min: Math.floor(index / 30) * 20,
+          x_max: (index % 30) * 40 + 24,
+          y_max: Math.floor(index / 30) * 20 + 16,
+        }),
     source_type: "human",
     source_model_id: null,
     source_prediction_id: null,
@@ -762,21 +738,70 @@ test("renders and selects from a 1500-annotation image", async ({ page }) => {
 
   await mountBuiltApp(page);
   await page.getByRole("button", { name: /CPT Coral Study/ }).click();
-  await page.getByRole("button", { name: "Annotate" }).click();
+  await openProjectTool(page, "Media", "Images & annotation");
+  await page.getByRole("button", { name: "Annotate", exact: true }).click();
 
   const allAnnotations = page
     .getByTestId("annotation-canvas")
     .locator("[data-testid^='annotation-']");
+  await page.getByRole("button", { name: "Fit (F)", exact: true }).click();
   await expect(allAnnotations).toHaveCount(1500, { timeout: 15000 });
-  await allAnnotations.first().dispatchEvent("pointerdown", {
-    button: 0,
-    buttons: 1,
-    clientX: 1,
-    clientY: 1,
-    pointerId: 1,
-    pointerType: "mouse",
+  const first = page.getByTestId("annotation-annotation-1");
+  const center = await first.evaluate((box) => {
+    const rect = box.getBoundingClientRect();
+    const label = box.parentElement
+      ?.querySelector("text")
+      ?.getBoundingClientRect();
+    if (!label) throw new Error("Expected a visible class label");
+    const left = Math.max(rect.left, label.left);
+    const right = Math.min(rect.right, label.right);
+    const top = Math.max(rect.top, label.top);
+    const bottom = Math.min(rect.bottom, label.bottom);
+    if (left >= right || top >= bottom)
+      throw new Error("Fixture label must overlap its box");
+    const x = (left + right) / 2;
+    const y = (top + bottom) / 2;
+    return {
+      x,
+      y,
+      hit: document.elementFromPoint(x, y)?.getAttribute("data-testid"),
+    };
   });
+  expect(center.hit).toBe("annotation-annotation-1");
+  await page.mouse.click(center.x, center.y);
   await expect(page.getByRole("heading", { name: "1 selected" })).toBeVisible();
+  const options = page
+    .getByRole("listbox", { name: "Objects" })
+    .getByRole("option");
+  await expect(options).toHaveCount(200);
+  await expect(options.first()).toHaveAttribute("aria-selected", "true");
+  await expect(options.last()).toHaveAttribute("aria-posinset", "200");
+  await expect(options.last()).toHaveAttribute("aria-setsize", "1500");
+
+  const jump = page.getByRole("spinbutton", {
+    name: "Jump to object position",
+  });
+  const jumpButton = page.getByRole("button", {
+    name: "Jump to object",
+    exact: true,
+  });
+  await jump.fill("1501");
+  await expect(jumpButton).toBeDisabled();
+  await jump.fill("1500");
+  await jumpButton.click();
+  await expect(options).toHaveCount(101);
+  await expect(options.first()).toHaveAttribute("aria-selected", "true");
+  await expect(options.nth(1)).toHaveAttribute("aria-posinset", "1401");
+  await expect(options.last()).toHaveAttribute("aria-posinset", "1500");
+  await options.last().press("Enter");
+  await expect(options.last()).toHaveAttribute("aria-selected", "true");
+
+  await page
+    .getByRole("button", { name: "Actual Size (100%)", exact: true })
+    .click();
+  await expect.poll(() => allAnnotations.count()).toBeLessThan(1500);
+  await expect.poll(() => allAnnotations.count()).toBeGreaterThan(0);
+  await expect(options.last()).toHaveAttribute("aria-setsize", "1500");
 });
 
 test("renders the first opened image after a deliberately delayed display response", async ({
@@ -843,7 +868,7 @@ test("renders the first opened image after a deliberately delayed display respon
     const request = route.request();
     const url = new URL(request.url());
     if (url.pathname.endsWith("/health")) {
-      await route.fulfill({ json: { status: "ok", version: "1.0.2" } });
+      await route.fulfill({ json: { status: "ok", version: "1.1.0" } });
       return;
     }
     if (
@@ -902,7 +927,8 @@ test("renders the first opened image after a deliberately delayed display respon
   try {
     await mountBuiltApp(page);
     await page.getByRole("button", { name: /CPT Coral Study/ }).click();
-    await page.getByRole("button", { name: "Annotate" }).click();
+    await openProjectTool(page, "Media", "Images & annotation");
+    await page.getByRole("button", { name: "Annotate", exact: true }).click();
 
     const canvas = page.getByTestId("annotation-canvas");
     await expect(canvas).toBeVisible();

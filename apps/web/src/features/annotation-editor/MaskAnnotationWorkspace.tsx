@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  type ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -8,6 +9,8 @@ import {
   useRef,
   useState,
 } from "react";
+
+import { flushSync } from "react-dom";
 
 import {
   getAnnotationSession,
@@ -31,6 +34,7 @@ import {
 } from "./annotationClipboard";
 import { CenterlineMeasurementLayer } from "./CenterlineMeasurementLayer";
 import { shouldIgnoreShortcutTarget } from "../../components/ui/keyboardShortcuts";
+import { useActionConfirmation } from "../../components/ui/ActionConfirmation";
 import {
   addMaskAnnotation,
   changeMaskAnnotationClass,
@@ -69,6 +73,8 @@ interface MaskAnnotationWorkspaceProps {
   onReturnToBoxes: () => void;
   onOpenBrush?: () => void;
   onClose: () => void;
+  renditionUrl?: string;
+  adjustmentControls?: ReactNode;
 }
 
 export function MaskAnnotationWorkspace({
@@ -79,8 +85,11 @@ export function MaskAnnotationWorkspace({
   onReturnToBoxes,
   onOpenBrush,
   onClose,
+  renditionUrl,
+  adjustmentControls,
 }: MaskAnnotationWorkspaceProps) {
   const queryClient = useQueryClient();
+  const { confirm, confirmationDialog } = useActionConfirmation();
   const [centerlineEditing, setCenterlineEditing] = useState(false);
   const [skeletonOverlay, setSkeletonOverlay] =
     useState<SkeletonOverlayModel | null>(null);
@@ -96,10 +105,13 @@ export function MaskAnnotationWorkspace({
   const stateRef = useRef(state);
   const savePromiseRef = useRef<Promise<boolean> | null>(null);
   const loadedImageIdRef = useRef<string | null>(null);
+  const imageContext = `${project.id}:${imageId}`;
+  const imageContextRef = useRef(imageContext);
 
   useLayoutEffect(() => {
     stateRef.current = state;
-  }, [state]);
+    imageContextRef.current = imageContext;
+  }, [imageContext, state]);
 
   useEffect(() => {
     onToolChange?.(state.tool);
@@ -109,6 +121,19 @@ export function MaskAnnotationWorkspace({
     setCenterlineEditing(false);
   }, [imageId]);
 
+  const sessionQuery = useQuery({
+    queryKey: ["annotation-session", project.id, imageId],
+    queryFn: ({ signal }) => getAnnotationSession(imageId, signal),
+    refetchOnWindowFocus: false,
+  });
+  const classes = sessionQuery.data?.label_classes;
+  const activeClassId =
+    classes?.find(
+      (label) => label.is_active && label.id === state.activeClassId,
+    )?.id ??
+    classes?.find((label) => label.is_active)?.id ??
+    null;
+
   useEffect(() => {
     setFillPending(false);
     setFillError(null);
@@ -116,13 +141,7 @@ export function MaskAnnotationWorkspace({
       fillRequestRef.current?.abort();
       fillRequestRef.current = null;
     };
-  }, [imageId, state.tool]);
-
-  const sessionQuery = useQuery({
-    queryKey: ["annotation-session", imageId],
-    queryFn: ({ signal }) => getAnnotationSession(imageId, signal),
-    refetchOnWindowFocus: false,
-  });
+  }, [activeClassId, imageId, state.tool]);
 
   useEffect(() => {
     const session = sessionQuery.data;
@@ -156,12 +175,12 @@ export function MaskAnnotationWorkspace({
   });
 
   const saveNow = useCallback(async (): Promise<boolean> => {
-    const snapshot = state;
-    if (!isDirty(snapshot)) {
-      return true;
-    }
     if (savePromiseRef.current) {
       return savePromiseRef.current;
+    }
+    const snapshot = stateRef.current;
+    if (!isDirty(snapshot)) {
+      return true;
     }
 
     const sentVersion = snapshot.documentVersion;
@@ -172,7 +191,7 @@ export function MaskAnnotationWorkspace({
           mask_annotations?: MaskAnnotationRecord[];
         };
         queryClient.setQueryData<MaskAwareAnnotationSession>(
-          ["annotation-session", imageId],
+          ["annotation-session", project.id, imageId],
           (current) =>
             current
               ? {
@@ -187,9 +206,15 @@ export function MaskAnnotationWorkspace({
                 }
               : current,
         );
-        dispatch({ type: "saveSucceeded", sentVersion, response });
+        if (imageContextRef.current === imageContext) {
+          // An immediate navigation or subsequent edit must see the acknowledged
+          // revision before this request releases its in-flight guard.
+          flushSync(() =>
+            dispatch({ type: "saveSucceeded", sentVersion, response }),
+          );
+        }
         await queryClient.invalidateQueries({
-          queryKey: ["project-images", project.id],
+          queryKey: ["images", project.id],
         });
         await queryClient.invalidateQueries({
           queryKey: ["mask-measurements"],
@@ -197,6 +222,7 @@ export function MaskAnnotationWorkspace({
         return true;
       })
       .catch((error: unknown) => {
+        if (imageContextRef.current !== imageContext) return false;
         const message =
           error instanceof Error ? error.message : "Mask save failed";
         dispatch({
@@ -211,7 +237,7 @@ export function MaskAnnotationWorkspace({
       });
     savePromiseRef.current = request;
     return request;
-  }, [persistDocument, project.id, queryClient, state]);
+  }, [imageContext, imageId, persistDocument, project.id, queryClient]);
 
   useEffect(() => {
     if (!isDirty(state) || state.saveState === "saving") {
@@ -240,7 +266,7 @@ export function MaskAnnotationWorkspace({
   }
 
   async function fillPolygon(seed: Point) {
-    const labelClassId = stateRef.current.activeClassId;
+    const labelClassId = activeClassId;
     const image = sessionQuery.data?.image;
     if (
       !labelClassId ||
@@ -297,7 +323,7 @@ export function MaskAnnotationWorkspace({
   }
 
   async function smartClosePolygon(seed: Point) {
-    const labelClassId = stateRef.current.activeClassId;
+    const labelClassId = activeClassId;
     const image = sessionQuery.data?.image;
     if (
       !labelClassId ||
@@ -536,22 +562,38 @@ export function MaskAnnotationWorkspace({
       loadedImageIdRef.current = imageId;
     }
     await queryClient.invalidateQueries({
-      queryKey: ["project-images", project.id],
+      queryKey: ["images", project.id],
     });
     await queryClient.invalidateQueries({ queryKey: ["mask-measurements"] });
   }, [imageId, project.id, queryClient, sessionQuery]);
 
   async function leaveWorkspace(destination: "boxes" | "close" | "brush") {
+    let saved = true;
+    while (savePromiseRef.current || isDirty(stateRef.current)) {
+      saved = await saveNow();
+      if (imageContextRef.current !== imageContext) return;
+      if (!saved) break;
+    }
+    if (
+      !saved &&
+      !(await confirm({
+        title: "Discard mask edits?",
+        message:
+          "The masks could not be saved. Discard the unsaved mask edits and leave this tool?",
+        confirmLabel: "Discard mask edits",
+        destructive: true,
+      }))
+    ) {
+      return;
+    }
+    if (imageContextRef.current !== imageContext) return;
     fillRequestRef.current?.abort();
     fillRequestRef.current = null;
     setFillPending(false);
-    const saved = await saveNow();
-    if (!saved && !window.confirm("Discard unsaved mask edits?")) {
-      return;
-    }
     await queryClient.invalidateQueries({
-      queryKey: ["annotation-session", imageId],
+      queryKey: ["annotation-session", project.id, imageId],
     });
+    if (imageContextRef.current !== imageContext) return;
     if (destination === "brush") {
       onOpenBrush?.();
     } else if (destination === "boxes") {
@@ -617,6 +659,7 @@ export function MaskAnnotationWorkspace({
       data-testid="mask-workspace"
       data-active-tool={state.tool}
     >
+      {confirmationDialog}
       <header className="annotation-editor-topbar">
         <div>
           <p className="eyebrow">Editable segmentation workspace</p>
@@ -668,7 +711,7 @@ export function MaskAnnotationWorkspace({
             className="visually-hidden"
             data-testid="activate-polygon-fill-tool"
             title="Click an enclosed region to create one countable mask object"
-            disabled={state.activeClassId === null}
+            disabled={activeClassId === null}
             onClick={() => {
               setCenterlineEditing(false);
               dispatch({ type: "setTool", tool: "fill" });
@@ -681,7 +724,7 @@ export function MaskAnnotationWorkspace({
             className="visually-hidden"
             data-testid="activate-smart-close-tool"
             title="Predict and close a weak or broken opening boundary"
-            disabled={state.activeClassId === null}
+            disabled={activeClassId === null}
             onClick={() => {
               setCenterlineEditing(false);
               dispatch({ type: "setTool", tool: "smart_close" });
@@ -728,6 +771,7 @@ export function MaskAnnotationWorkspace({
       <div className="annotation-editor-body">
         <aside className="annotation-tool-rail" aria-label="Annotation tools" />
         <aside className="annotation-editor-sidebar">
+          {adjustmentControls}
           <section className="annotation-sidebar-section">
             <div className="section-heading">
               <div>
@@ -833,11 +877,12 @@ export function MaskAnnotationWorkspace({
               {sessionQuery.data.label_classes.map((labelClass) => (
                 <li
                   key={labelClass.id}
-                  className={`annotation-class-row ${state.activeClassId === labelClass.id ? "selected" : ""}`}
+                  className={`annotation-class-row ${activeClassId === labelClass.id ? "selected" : ""}`}
                 >
                   <button
                     type="button"
                     className="annotation-class-button"
+                    disabled={!labelClass.is_active}
                     onClick={() => applyClass(labelClass.id)}
                   >
                     <span
@@ -953,6 +998,7 @@ export function MaskAnnotationWorkspace({
               onRevisionCommitted={refreshAfterMeasurementChange}
             />
             <SkeletonAnalysisPanel
+              projectId={project.id}
               selectedMask={selectedMeasurementMask}
               documentDirty={isDirty(state)}
               onOverlayChange={setSkeletonOverlay}
@@ -973,7 +1019,7 @@ export function MaskAnnotationWorkspace({
             label="Polygon mask viewport"
           >
             <img
-              src={imageDisplayUrl(image.id)}
+              src={renditionUrl ?? imageDisplayUrl(image.id)}
               alt={image.original_filename}
               draggable={false}
               style={{
@@ -989,7 +1035,7 @@ export function MaskAnnotationWorkspace({
               height={image.height_px}
               masks={state.document.maskAnnotations}
               classColors={classColors}
-              activeClassId={state.activeClassId}
+              activeClassId={activeClassId}
               tool={state.tool}
               selectedMaskIds={state.selectedMaskIds}
               onCreate={createMask}

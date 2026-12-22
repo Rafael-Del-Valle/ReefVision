@@ -2,9 +2,22 @@ import type { WorkspacePresetId } from "./workspacePresets";
 
 export type WorkspaceInspectorView =
   | "gallery"
+  | "field_capture"
+  | "project_assets"
+  | "acquisition_sources"
   | "versions"
   | "interoperability"
+  | "environmental_context"
+  | "computed_metrics"
+  | "scientific_heatmaps"
+  | "ecology"
+  | "multimodal"
+  | "research_ecology"
+  | "study_design"
+  | "monitoring"
+  | "reproducibility"
   | "models"
+  | "model_comparison"
   | "training"
   | "classification"
   | "video"
@@ -12,8 +25,11 @@ export type WorkspaceInspectorView =
   | "classes"
   | "quality_control"
   | "review_queue"
+  | "reviewer_lab"
   | "advanced_providers"
-  | "workflows";
+  | "compute"
+  | "workflows"
+  | "workflow_schedules";
 
 export type WorkspaceEvidenceBoundary =
   "mixed" | "provisional" | "review" | "record";
@@ -39,9 +55,22 @@ export interface WorkspacePresetInspectorGuidance {
 
 export const WORKSPACE_INSPECTOR_VIEWS: WorkspaceInspectorView[] = [
   "gallery",
+  "field_capture",
+  "project_assets",
+  "acquisition_sources",
   "versions",
   "interoperability",
+  "environmental_context",
+  "computed_metrics",
+  "scientific_heatmaps",
+  "ecology",
+  "research_ecology",
+  "multimodal",
+  "study_design",
+  "monitoring",
+  "reproducibility",
   "models",
+  "model_comparison",
   "training",
   "classification",
   "video",
@@ -49,14 +78,206 @@ export const WORKSPACE_INSPECTOR_VIEWS: WorkspaceInspectorView[] = [
   "classes",
   "quality_control",
   "review_queue",
+  "reviewer_lab",
   "advanced_providers",
+  "compute",
   "workflows",
+  "workflow_schedules",
 ];
 
 const WORKSPACE_INSPECTORS: Record<
   WorkspaceInspectorView,
   WorkspaceInspectorDefinition
 > = {
+  compute: {
+    title: "Jobs and resources",
+    summary: "Inspect this project's running jobs, queue and checkpoints.",
+    boundary: "record",
+    recordPolicy:
+      "Local CPU and GPU limits apply to every project. A resumed job keeps its original identity and verified outputs.",
+    actions: [
+      {
+        label: "Training",
+        target: "training",
+        description: "Inspect training progress and registered checkpoints.",
+      },
+    ],
+  },
+  acquisition_sources: {
+    title: "Acquisition sources",
+    summary: "Inspect the source, recording clock and capture history.",
+    boundary: "record",
+    recordPolicy:
+      "Captures preserve the source media and clock declaration. A local camera needs explicit approval.",
+    actions: [
+      {
+        label: "Schedules",
+        target: "workflow_schedules",
+        description: "Set a cadence for a saved acquisition workflow.",
+      },
+    ],
+  },
+  monitoring: {
+    title: "Monitoring",
+    summary: "Assess observation windows and review proposed alerts.",
+    boundary: "review",
+    recordPolicy:
+      "Assessments retain their sources, effort and units. Each alert decision records its reviewer.",
+    actions: [
+      {
+        label: "Environmental context",
+        target: "environmental_context",
+        description:
+          "Inspect the observations behind environmental monitoring.",
+      },
+    ],
+  },
+  model_comparison: {
+    title: "Model comparison",
+    summary:
+      "Inspect paired observations and differences between two reviewed checkpoints.",
+    boundary: "review",
+    recordPolicy:
+      "Reference groups, exclusions and model identities are frozen with the report.",
+    actions: [
+      {
+        label: "Model Hub",
+        target: "models",
+        description: "Review model and runtime compatibility.",
+      },
+    ],
+  },
+  reproducibility: {
+    title: "Research reproducibility package",
+    summary:
+      "Export or verify frozen study, review and model evidence with source checksums.",
+    boundary: "record",
+    recordPolicy:
+      "Imports create an independent project and retain the original proof.",
+    actions: [
+      {
+        label: "Study design",
+        target: "study_design",
+        description: "Open frozen design revisions.",
+      },
+      {
+        label: "Reviewer lab",
+        target: "reviewer_lab",
+        description: "Open sealed agreement reports.",
+      },
+      {
+        label: "Model comparison",
+        target: "model_comparison",
+        description: "Open paired comparisons.",
+      },
+    ],
+  },
+  multimodal: {
+    title: "Multimodal analysis",
+    summary:
+      "Compare paired optical measurements on a reviewed acoustic clock and spatial footprint.",
+    boundary: "record",
+    recordPolicy:
+      "A frozen study retains source measurements, alignment uncertainties, decision and reviewer.",
+    actions: [
+      {
+        label: "Organisms & ecology",
+        target: "research_ecology",
+        description: "Review registered identities and linked image evidence.",
+      },
+    ],
+  },
+  study_design: {
+    title: "Study design",
+    summary:
+      "Review the frozen roster, independent units and paired growth evidence.",
+    boundary: "record",
+    recordPolicy:
+      "Each saved revision retains the declaration and its review time.",
+    actions: [
+      {
+        label: "Organisms & ecology",
+        target: "ecology",
+        description: "Review assignments and calibrated growth evidence.",
+      },
+    ],
+  },
+  project_assets: {
+    title: "Project assets",
+    summary: "Review source recordings, sampling clocks and spectral bands.",
+    boundary: "review",
+    recordPolicy:
+      "Reports preserve the original sample clock, calibration and source checksums.",
+    actions: [
+      {
+        label: "Workflow builder",
+        target: "workflows",
+        description: "Run a saved asset analysis.",
+      },
+    ],
+  },
+  field_capture: {
+    title: "Field evidence",
+    summary:
+      "Keep local observations with the original media and documented source clock.",
+    boundary: "review",
+    recordPolicy:
+      "Reconciliation preserves conflicting observations for an attributed decision.",
+    actions: [
+      {
+        label: "Quality control",
+        target: "quality_control",
+        description: "Review acquisition quality on imported project media.",
+      },
+      {
+        label: "Workflow builder",
+        target: "workflows",
+        description: "Run a saved, sealed field batch reconciliation.",
+      },
+    ],
+  },
+  research_ecology: {
+    title: "Organisms & ecology",
+    summary:
+      "Review taxon proposals and inspect independent-unit survey evidence.",
+    boundary: "review",
+    recordPolicy:
+      "Saved assessments retain source checksums, effort and local review history.",
+    actions: [
+      {
+        label: "Reviewer lab",
+        target: "reviewer_lab",
+        description:
+          "Manage the local roles used for taxonomy and known-presence decisions.",
+      },
+      {
+        label: "Workflow Builder",
+        target: "workflows",
+        description: "Reopen a saved detectability analysis.",
+      },
+    ],
+  },
+  ecology: {
+    title: "Organisms & ecology",
+    summary:
+      "Record organism identity and inspect repeated calibrated observations.",
+    boundary: "review",
+    recordPolicy:
+      "Identity and source links preserve evidence for scientific review. Projected changes use two-dimensional geometry.",
+    actions: [
+      {
+        label: "Images & annotation",
+        target: "gallery",
+        description: "Review and calibrate an observation's source image.",
+      },
+      {
+        label: "Workflow Builder",
+        target: "workflows",
+        description:
+          "Use the ecological identity and measurement source nodes.",
+      },
+    ],
+  },
   gallery: {
     title: "Image annotation & inference",
     summary:
@@ -119,6 +340,68 @@ const WORKSPACE_INSPECTORS: Record<
         label: "Images & annotation",
         target: "gallery",
         description: "Return to managed project imagery and annotations.",
+      },
+    ],
+  },
+  environmental_context: {
+    title: "Environmental observations",
+    summary:
+      "Inspect project scientific records and import local sensor or NOAA station observations.",
+    boundary: "record",
+    recordPolicy:
+      "Original and normalized quantities retain observation time, depth, quality flags, and source provenance. Unknown depth remains unknown; source kinds distinguish observations from modeled and derived data.",
+    actions: [
+      {
+        label: "Images & annotation",
+        target: "gallery",
+        description: "Return to the imagery associated with project records.",
+      },
+      {
+        label: "Video & tracking",
+        target: "video",
+        description: "Inspect organism tracks and geographic observations.",
+      },
+    ],
+  },
+  computed_metrics: {
+    title: "Computed scientific metrics",
+    summary:
+      "Define unit-aware expressions and calculate immutable results from explicit scientific records.",
+    boundary: "record",
+    recordPolicy:
+      "Every result preserves the formula version, definition hash, input snapshots, units, uncertainty, subject identity, and workflow provenance. Verified annotations and unverified predictions remain separate evidence categories.",
+    actions: [
+      {
+        label: "Environmental Context",
+        target: "environmental_context",
+        description: "Inspect the scientific records used as metric inputs.",
+      },
+      {
+        label: "Workflow Builder",
+        target: "workflows",
+        description: "Run a saved metric definition in a reproducible graph.",
+      },
+    ],
+  },
+  scientific_heatmaps: {
+    title: "Scientific spatial heatmaps",
+    summary:
+      "Inspect source-pixel object distributions with independent reviewed-box, verified-mask, and provisional-prediction layers.",
+    boundary: "mixed",
+    recordPolicy:
+      "Heatmaps are read-only derived views. Bounding-rectangle centroids determine grid membership. They do not establish union mask coverage, calibrated physical density, or reviewer agreement. Pending predictions are never counted as verified annotations.",
+    actions: [
+      {
+        label: "Images & annotation",
+        target: "gallery",
+        description:
+          "Inspect original imagery and use the canonical annotation workflow.",
+      },
+      {
+        label: "Computed Metrics",
+        target: "computed_metrics",
+        description:
+          "Inspect unit-aware calculations and immutable scientific records.",
       },
     ],
   },
@@ -263,6 +546,26 @@ const WORKSPACE_INSPECTORS: Record<
       },
     ],
   },
+  reviewer_lab: {
+    title: "Independent reviewer agreement",
+    summary:
+      "Assign two blinded decisions on pinned project originals and send disagreements to a distinct adjudicator.",
+    boundary: "review",
+    recordPolicy:
+      "Sealed reports preserve local role revisions and independent decisions.",
+    actions: [
+      {
+        label: "Review queue",
+        target: "review_queue",
+        description: "Review the project queue that supplies candidates.",
+      },
+      {
+        label: "Workflow Builder",
+        target: "workflows",
+        description: "Replay a sealed agreement report.",
+      },
+    ],
+  },
   review_queue: {
     title: "Scientist review queue",
     summary:
@@ -300,6 +603,21 @@ const WORKSPACE_INSPECTORS: Record<
         label: "Workflow builder",
         target: "workflows",
         description: "Compose repeatable video and pose analysis workflows.",
+      },
+    ],
+  },
+  workflow_schedules: {
+    title: "Workflow schedules",
+    summary:
+      "Inspect due times, missed intervals and the results of each local run.",
+    boundary: "record",
+    recordPolicy:
+      "Each occurrence retains the saved graph revision, inputs and run identity.",
+    actions: [
+      {
+        label: "Workflow builder",
+        target: "workflows",
+        description: "Create or revise a workflow to schedule.",
       },
     ],
   },

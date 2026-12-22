@@ -1,6 +1,6 @@
+import { mountBuiltApp } from "./mountBuiltApp";
+import { openProjectTool } from "./workspaceNavigation";
 import { expect, test } from "@playwright/test";
-import { readFile, readdir } from "node:fs/promises";
-import path from "node:path";
 
 const project = {
   id: "project-1",
@@ -149,41 +149,28 @@ test("imports an image and updates leakage-group metadata", async ({
     await route.abort();
   });
 
-  const assetDirectory = path.resolve("dist/assets");
-  const assets = await readdir(assetDirectory);
-  const scriptName = assets.find(
-    (name) => name.startsWith("index-") && name.endsWith(".js"),
-  );
-  const styleName = assets.find((name) => name.endsWith(".css"));
-  if (!scriptName || !styleName)
-    throw new Error("Vite build assets are missing");
-  const [script, style] = await Promise.all([
-    readFile(path.join(assetDirectory, scriptName), "utf8"),
-    readFile(path.join(assetDirectory, styleName), "utf8"),
-  ]);
-  await page.route("http://127.0.0.1:8000/", async (route) => {
-    await route.fulfill({
-      contentType: "text/html",
-      body: '<main id="root"></main>',
-    });
-  });
-  await page.goto("http://127.0.0.1:8000/");
-  const packageMetadata = JSON.parse(
-    await readFile(path.resolve("package.json"), "utf8"),
-  ) as { version: string };
-  await page.evaluate((version) => {
-    window.localStorage.setItem(
-      `reefvision.onboarding.dismissed.${version}`,
-      "true",
-    );
-  }, packageMetadata.version);
-  await page.addStyleTag({ content: style });
-  await page.addScriptTag({ content: script, type: "module" });
+  await mountBuiltApp(page);
 
   await page.getByRole("button", { name: /CPT Coral Study/ }).click();
+
+  await openProjectTool(page, "Media", "Images & annotation");
   await expect(
     page.getByRole("heading", { name: "Project gallery" }),
   ).toBeVisible();
+
+  const filters = page.locator("form.gallery-filters");
+  const filename = filters.getByPlaceholder("Search filenames");
+  for (const width of [1440, 1100, 700, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    await filename.fill("reef-field");
+    await expect
+      .poll(() =>
+        filters.evaluate((form) => form.scrollWidth - form.clientWidth),
+      )
+      .toBeLessThanOrEqual(1);
+    await filters.getByRole("button", { name: "Clear", exact: true }).click();
+    await expect(filename).toHaveValue("");
+  }
 
   await page.getByLabel("Import files").setInputFiles({
     name: "swiftia-frame.png",

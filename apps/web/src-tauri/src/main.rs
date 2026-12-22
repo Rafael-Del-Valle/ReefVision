@@ -1,11 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use std::os::windows::process::CommandExt;
 
 use serde::Serialize;
 #[cfg(test)]
 use std::sync::Arc;
-#[cfg(target_os = "windows")]
-use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null};
 use std::{
+    ffi::OsStr,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -17,10 +17,19 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "windows")]
+use std::{
+    mem::MaybeUninit,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    ptr::null,
+};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE},
+    Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    },
     System::Threading::CreateMutexW,
     UI::WindowsAndMessaging::{FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE},
 };
@@ -125,6 +134,8 @@ impl ManagedProcess for BackendProcess {
 }
 
 struct DesktopState {
+    #[cfg(target_os = "windows")]
+    session: String,
     backend: ManagedBackend<BackendProcess>,
     context: DesktopContext,
 }
@@ -174,6 +185,11 @@ fn open_training_console(state: State<'_, DesktopState>, run_id: String) -> Resu
             + r#"
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$sessionHeaders = @{ 'X-ReefVision-Session' = $env:REEFVISION_DESKTOP_SESSION }
+$env:REEFVISION_DESKTOP_SESSION = $null
+if ($sessionHeaders['X-ReefVision-Session'] -cnotmatch '^[0-9a-f]{64}$') {
+  throw 'Training monitor requires a valid desktop session.'
+}
 # User-supplied run names, metric labels, and error messages are not
 # terminal commands. Strip ANSI/C1 escape strings and invisible controls
 # from displayed fields only; do not modify persisted run provenance.
@@ -203,7 +219,7 @@ function Test-FiniteMetricValue {
 Write-Host 'ReefVision training monitor (read-only). Close this window to stop monitoring.'
 while ($true) {
   try {
-    $run = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 10
+    $run = Invoke-RestMethod -Uri $url -Method Get -Headers $sessionHeaders -MaximumRedirection 0 -TimeoutSec 10
     Clear-Host
     Write-Host ('ReefVision - {0}' -f (Format-SafeText $run.run_name))
     Write-Host ('Status: {0} | Stage: {1}' -f (Format-SafeText $run.status), (Format-SafeText $run.stage))
@@ -262,7 +278,7 @@ while ($true) {
     # The API reads only the persisted run log, with path confinement and a
     # bounded tail. This console never opens a training process or writes logs.
     try {
-      $tail = Invoke-RestMethod -Uri ($url + '/logs/tail') -Method Get -TimeoutSec 5
+      $tail = Invoke-RestMethod -Uri ($url + '/logs/tail') -Method Get -Headers $sessionHeaders -MaximumRedirection 0 -TimeoutSec 5
       if ($tail.available -and $tail.text) {
         Write-Host ''
         Write-Host 'Training job log (last 20 lines, read-only)'
@@ -288,8 +304,10 @@ while ($true) {
   }
   Start-Sleep -Seconds 2
 }
+$sessionHeaders.Clear()
 "#;
         Command::new("powershell.exe")
+            .env("REEFVISION_DESKTOP_SESSION", &state.session)
             .args(["-NoProfile", "-NoExit", "-Command", &script])
             .spawn()
             .map_err(|error| format!("Could not open PowerShell training monitor: {error}"))?;
@@ -326,11 +344,39 @@ fn focus_existing_instance_window() {
 fn focus_existing_instance_window() {}
 
 #[cfg(target_os = "windows")]
-fn acquire_single_instance_guard() -> std::io::Result<Option<SingleInstanceGuard>> {
-    let mutex_name: Vec<u16> = OsStr::new("Local\\ReefVisionDesktopInstance")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+fn instance_mutex_name(acceptance_profile: Option<&Path>) -> std::io::Result<String> {
+    let Some(profile) = acceptance_profile else {
+        return Ok("Local\\ReefVisionDesktopInstance".into());
+    };
+    let directory = profile.canonicalize()?;
+    if !directory.join(ACCEPTANCE_MARKER).is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "The isolated desktop mutex requires a marked acceptance profile",
+        ));
+    }
+    // The Windows file identity keys aliases of the same canonical directory alike.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(directory)?;
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    Ok(format!(
+        "Local\\ReefVisionDesktopAcceptance-{:08x}-{:08x}{:08x}",
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_single_instance_guard(
+    acceptance_profile: Option<&Path>,
+) -> std::io::Result<Option<SingleInstanceGuard>> {
+    let name = instance_mutex_name(acceptance_profile)?;
+    let mutex_name: Vec<u16> = OsStr::new(&name).encode_wide().chain(Some(0)).collect();
     let handle = unsafe { CreateMutexW(null(), 1, mutex_name.as_ptr()) };
     if handle.is_null() {
         return Err(std::io::Error::last_os_error());
@@ -347,8 +393,14 @@ fn acquire_single_instance_guard() -> std::io::Result<Option<SingleInstanceGuard
 }
 
 #[cfg(not(target_os = "windows"))]
-fn acquire_single_instance_guard() -> std::io::Result<Option<SingleInstanceGuard>> {
+fn acquire_single_instance_guard(
+    _acceptance_profile: Option<&Path>,
+) -> std::io::Result<Option<SingleInstanceGuard>> {
     Ok(Some(SingleInstanceGuard))
+}
+
+fn focus_existing_on_duplicate(acceptance_profile: Option<&Path>) -> bool {
+    acceptance_profile.is_none()
 }
 
 fn workspace_root() -> std::io::Result<PathBuf> {
@@ -447,21 +499,18 @@ fn backend_port_path(data_dir: &Path) -> PathBuf {
 }
 
 fn packaged_backend_executable_name() -> String {
-    format!("reefvision-api{}", std::env::consts::EXE_SUFFIX)
+    format!("python{}", std::env::consts::EXE_SUFFIX)
 }
 
 fn packaged_backend_path_from_resource_dir(resource_dir: &Path) -> PathBuf {
     resource_dir
-        .join("backend")
-        .join("reefvision-api")
+        .join(selected_runtime())
         .join(packaged_backend_executable_name())
 }
 
 fn packaged_model_catalog_path_from_resource_dir(resource_dir: &Path) -> PathBuf {
     resource_dir
-        .join("backend")
-        .join("reefvision-api")
-        .join("_internal")
+        .join("app")
         .join("config")
         .join("model_catalog.json")
 }
@@ -550,7 +599,53 @@ fn shutdown_process<P: ManagedProcess>(
     ShutdownOutcome::Forced
 }
 
+// Supply the credential inside the Windows process boundary, including direct
+// video/image requests. It is never serialized in the desktop context or URL.
+#[cfg(target_os = "windows")]
+fn bind_session(window: tauri::WebviewWindow, port: u16, key: String) -> tauri::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+    use webview2_com::{take_pwstr, WebResourceRequestedEventHandler};
+    use windows::core::{HSTRING, PWSTR};
+    window.with_webview(move |view| {
+        let register = || -> windows::core::Result<()> {
+            // SAFETY: Tauri invokes this closure on the WebView's owning thread.
+            // Read the URI allocated by WebView2 and free it via take_pwstr.
+            unsafe {
+                let core = view.controller().CoreWebView2()?;
+                let prefix = format!("http://127.0.0.1:{port}/api/v1/");
+                core.AddWebResourceRequestedFilter(
+                    &HSTRING::from(format!("{prefix}*")),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                )?;
+                let mut token = 0;
+                core.add_WebResourceRequested(
+                    &WebResourceRequestedEventHandler::create(Box::new(move |_, event| {
+                        if let Some(event) = event {
+                            let request = event.Request()?;
+                            let mut uri = PWSTR::null();
+                            request.Uri(&mut uri)?;
+                            if take_pwstr(uri).starts_with(&prefix) {
+                                request.Headers()?.SetHeader(
+                                    &HSTRING::from("X-ReefVision-Session"),
+                                    &HSTRING::from(&key),
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
+            Ok(())
+        };
+        if register().is_err() {
+            eprintln!("Desktop request authorization could not be initialized");
+        }
+    })
+}
+
 fn spawn_dev_backend(
+    key: &str,
     data_dir: &Path,
     log_file: &Path,
     port_file: &Path,
@@ -564,6 +659,7 @@ fn spawn_dev_backend(
     }
 
     let child = Command::new(python)
+        .env("REEFVISION_DESKTOP_SESSION", key)
         .arg("-m")
         .arg("reefvision.desktop")
         .arg("--host")
@@ -584,6 +680,7 @@ fn spawn_dev_backend(
 }
 
 fn spawn_packaged_backend(
+    key: &str,
     app: &AppHandle,
     data_dir: &Path,
     log_file: &Path,
@@ -599,6 +696,9 @@ fn spawn_packaged_backend(
     let log_file_arg = log_file.to_string_lossy().into_owned();
     let port_file_arg = port_file.to_string_lossy().into_owned();
     let child = Command::new(&executable)
+        .args(["-I", "-B", "-m", "reefvision.desktop"])
+        .creation_flags(0x08000000)
+        .env("REEFVISION_DESKTOP_SESSION", key)
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--data-dir")
@@ -618,6 +718,7 @@ fn spawn_packaged_backend(
 }
 
 fn spawn_backend(
+    key: &str,
     app: &AppHandle,
     data_dir: &Path,
     port_file: &Path,
@@ -634,9 +735,9 @@ fn spawn_backend(
     }
 
     if cfg!(debug_assertions) {
-        spawn_dev_backend(data_dir, &log_file, port_file)
+        spawn_dev_backend(key, data_dir, &log_file, port_file)
     } else {
-        spawn_packaged_backend(app, data_dir, &log_file, port_file)
+        spawn_packaged_backend(key, app, data_dir, &log_file, port_file)
     }
 }
 
@@ -655,10 +756,15 @@ fn shutdown_backend(state: &DesktopState) {
 }
 
 fn main() {
-    let _single_instance_guard = match acquire_single_instance_guard() {
+    let acceptance_profile = acceptance_data_dir_from_environment()
+        .expect("ReefVision could not validate its requested acceptance profile");
+    let _single_instance_guard = match acquire_single_instance_guard(acceptance_profile.as_deref())
+    {
         Ok(Some(guard)) => guard,
         Ok(None) => {
-            focus_existing_instance_window();
+            if focus_existing_on_duplicate(acceptance_profile.as_deref()) {
+                focus_existing_instance_window();
+            }
             eprintln!("ReefVision desktop is already running.");
             return;
         }
@@ -667,14 +773,33 @@ fn main() {
         }
     };
 
+    let mut context = tauri::generate_context!();
+    if acceptance_profile.is_some() {
+        // Keep ordinary title-based activation away from these disposable windows as well.
+        for window in &mut context.config_mut().app.windows {
+            if window.label == "main" {
+                window.title = "ReefVision (isolated acceptance)".into();
+            }
+        }
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![desktop_context, open_training_console])
+        .invoke_handler(tauri::generate_handler![
+            desktop_context,
+            open_training_console
+        ])
         .setup(|app| {
             let data_dir = resolve_desktop_data_dir(app.handle())?;
             let handle = app.handle().clone();
             let port_file = backend_port_path(&data_dir);
-            let mut backend = spawn_backend(&handle, &data_dir, &port_file)?;
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes)
+                .map_err(|_| std::io::Error::other("Desktop session unavailable"))?;
+            let key = bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let mut backend = spawn_backend(&key, &handle, &data_dir, &port_file)?;
             let port = match wait_for_backend_port(&port_file, BACKEND_STARTUP_TIMEOUT) {
                 Ok(port) => port,
                 Err(error) => {
@@ -687,6 +812,13 @@ fn main() {
                     return Err(error.into());
                 }
             };
+            #[cfg(target_os = "windows")]
+            bind_session(
+                app.get_webview_window("main")
+                    .ok_or_else(|| std::io::Error::other("Main window unavailable"))?,
+                port,
+                key.clone(),
+            )?;
             let context = DesktopContext {
                 api_base_url: format!("http://127.0.0.1:{port}/api/v1"),
                 data_dir: data_dir.display().to_string(),
@@ -694,13 +826,15 @@ fn main() {
             };
             let app_handle = app.handle().clone();
             app.manage(DesktopState {
+                #[cfg(target_os = "windows")]
+                session: key,
                 backend: ManagedBackend::new(backend),
                 context,
             });
             install_panic_shutdown_hook(app_handle);
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("ReefVision desktop shell encountered an unrecoverable error");
 
     app.run(|app_handle, event| {
@@ -725,9 +859,65 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ordinary_mode_keeps_the_existing_desktop_mutex_and_duplicate_activation() {
+        assert_eq!(
+            instance_mutex_name(None).unwrap(),
+            "Local\\ReefVisionDesktopInstance"
+        );
+        assert!(focus_existing_on_duplicate(None));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn marked_acceptance_profiles_share_only_their_canonical_directory_mutex() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "reefvision-acceptance-lock-{}-{unique}",
+            std::process::id()
+        ));
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        assert!(instance_mutex_name(Some(&first)).is_err());
+        for path in [&first, &second] {
+            fs::write(path.join(ACCEPTANCE_MARKER), "test-only profile").unwrap();
+        }
+
+        let alias = second.join("..").join("first");
+        assert_eq!(
+            instance_mutex_name(Some(&first)).unwrap(),
+            instance_mutex_name(Some(&alias)).unwrap()
+        );
+        assert_ne!(
+            instance_mutex_name(Some(&first)).unwrap(),
+            instance_mutex_name(Some(&second)).unwrap()
+        );
+        let one = acquire_single_instance_guard(Some(&first)).unwrap();
+        let duplicate = acquire_single_instance_guard(Some(&alias)).unwrap();
+        let other = acquire_single_instance_guard(Some(&second)).unwrap();
+        assert!(one.is_some() && duplicate.is_none() && other.is_some());
+        assert!(!focus_existing_on_duplicate(Some(&first)));
+        drop((one, other));
+        for path in [first, second] {
+            fs::remove_file(path.join(ACCEPTANCE_MARKER)).unwrap();
+            fs::remove_dir(path).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn training_console_accepts_only_opaque_run_ids() {
-        assert!(valid_training_run_id("b530769c-2a79-4d44-a36e-61d988d5fa78"));
+        assert!(valid_training_run_id(
+            "b530769c-2a79-4d44-a36e-61d988d5fa78"
+        ));
         assert!(valid_training_run_id("run-1"));
         assert!(!valid_training_run_id(""));
         assert!(!valid_training_run_id("not a run"));
@@ -886,8 +1076,7 @@ mod tests {
         assert_eq!(
             executable,
             resource_dir
-                .join("backend")
-                .join("reefvision-api")
+                .join(selected_runtime())
                 .join(packaged_backend_executable_name())
         );
     }
@@ -899,9 +1088,7 @@ mod tests {
         assert_eq!(
             packaged_model_catalog_path_from_resource_dir(&resource_dir),
             resource_dir
-                .join("backend")
-                .join("reefvision-api")
-                .join("_internal")
+                .join("app")
                 .join("config")
                 .join("model_catalog.json")
         );
@@ -935,5 +1122,14 @@ mod tests {
         std::env::remove_var(ACCEPTANCE_MODE_ENV);
         std::env::remove_var(ACCEPTANCE_DATA_DIR_ENV);
         fs::remove_dir_all(data_dir).unwrap();
+    }
+}
+
+// The preview launcher sets this only after a successful functional GPU probe.
+fn selected_runtime() -> &'static str {
+    if std::env::var("REEFVISION_PREVIEW_RUNTIME").as_deref() == Ok("cuda") {
+        "cuda"
+    } else {
+        "cpu"
     }
 }

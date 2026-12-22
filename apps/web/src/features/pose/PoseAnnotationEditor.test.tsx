@@ -28,6 +28,36 @@ const oldSchema: PoseLandmarkSchema = {
   edges: [{ from: "bell_center", to: "tentacle" }],
 };
 
+const stableSchema: PoseLandmarkSchema = {
+  id: "stable-jellyfish-schema",
+  revision: 1,
+  groups: [
+    { name: "Bell center", count: 1 },
+    { name: "Tentacle", count: 2 },
+  ],
+  landmarks: [
+    { id: "bell_center", name: "Bell center", required: true },
+    {
+      id: "tentacle_1",
+      name: "Tentacle",
+      repeat_group: "tentacle",
+      repeat_index: 0,
+      required: true,
+    },
+    {
+      id: "tentacle_2",
+      name: "Tentacle",
+      repeat_group: "tentacle",
+      repeat_index: 1,
+      required: true,
+    },
+  ],
+  edges: [
+    { from: "bell_center", to: "tentacle_1" },
+    { from: "bell_center", to: "tentacle_2" },
+  ],
+};
+
 const oldPose: PoseInstance = {
   id: "pose-old",
   revision: 2,
@@ -128,6 +158,89 @@ function savedPose(
 }
 
 describe("PoseAnnotationEditor", () => {
+  it("assigns stable landmark IDs to repeated anatomical placements", async () => {
+    const onSave = vi.fn(async (request: PoseSaveRequest) =>
+      savedPose(request),
+    );
+    const blankPose: PoseInstance = {
+      id: "stable-pose",
+      revision: 1,
+      schema_id: stableSchema.id,
+      schema_revision: stableSchema.revision,
+      observations: [],
+    };
+    render(
+      <PoseAnnotationEditor
+        imageUrl="data:image/png;base64,"
+        imageWidth={900}
+        imageHeight={600}
+        schema={stableSchema}
+        poses={[blankPose]}
+        onSave={onSave}
+      />,
+    );
+    const stage = installStageBounds();
+    fireEvent.click(screen.getByRole("button", { name: "Place Tentacle" }));
+    fireEvent.pointerDown(stage, { button: 0, clientX: 300, clientY: 300 });
+    fireEvent.pointerDown(stage, { button: 0, clientX: 500, clientY: 300 });
+    fireEvent.click(screen.getByRole("button", { name: "Save pose" }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(
+      onSave.mock.calls[0][0].observations.map((item) => item.landmark_id),
+    ).toEqual(["tentacle_1", "tentacle_2"]);
+    expect(screen.queryAllByTestId(/pose-skeleton-/)).toHaveLength(0);
+  });
+
+  it("keeps explicit repeated slots stable after landmark reorder", async () => {
+    const reordered: PoseLandmarkSchema = {
+      ...stableSchema,
+      revision: 2,
+      landmarks: [
+        stableSchema.landmarks![0],
+        stableSchema.landmarks![2],
+        stableSchema.landmarks![1],
+      ],
+    };
+    const onSave = vi.fn(async (request: PoseSaveRequest) =>
+      savedPose(request),
+    );
+    render(
+      <PoseAnnotationEditor
+        imageUrl="data:image/png;base64,"
+        imageWidth={900}
+        imageHeight={600}
+        schema={reordered}
+        poses={[
+          {
+            id: "reordered-pose",
+            revision: 1,
+            schema_id: reordered.id,
+            schema_revision: reordered.revision,
+            observations: [],
+          },
+        ]}
+        onSave={onSave}
+      />,
+    );
+    const stage = installStageBounds();
+    fireEvent.click(screen.getByRole("button", { name: "Place Tentacle" }));
+    fireEvent.pointerDown(stage, { button: 0, clientX: 300, clientY: 300 });
+    fireEvent.pointerDown(stage, { button: 0, clientX: 500, clientY: 300 });
+    fireEvent.click(screen.getByRole("button", { name: "Save pose" }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(
+      onSave.mock.calls[0][0].observations.map((item) => ({
+        id: item.landmark_id,
+        occurrence: item.occurrence_index,
+      })),
+    ).toEqual([
+      { id: "tentacle_2", occurrence: 1 },
+      { id: "tentacle_1", occurrence: 0 },
+    ]);
+  });
+
   it("stores eight repeated tentacles under one semantic label", async () => {
     const onSave = vi.fn(async (request: PoseSaveRequest) =>
       savedPose(request),
@@ -300,7 +413,7 @@ describe("PoseAnnotationEditor", () => {
     );
   });
 
-  it("marks dragged model landmarks as corrected and saves source-image coordinates", async () => {
+  it("keeps the canvas ahead of landmark details during a first drag and saves the correction", async () => {
     const modelPose: PoseInstance = {
       ...poseA,
       id: "pose-model",
@@ -327,12 +440,23 @@ describe("PoseAnnotationEditor", () => {
       />,
     );
     const stage = installStageBounds();
+    expect(
+      screen.queryByRole("complementary", {
+        name: "Selected landmark details",
+      }),
+    ).not.toBeInTheDocument();
 
     fireEvent.pointerDown(screen.getByTestId("pose-landmark-model-bell"), {
       button: 0,
       clientX: 450,
       clientY: 300,
     });
+    const details = screen.getByRole("complementary", {
+      name: "Selected landmark details",
+    });
+    expect(
+      stage.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     fireEvent.pointerMove(stage, {
       buttons: 1,
       clientX: 540,

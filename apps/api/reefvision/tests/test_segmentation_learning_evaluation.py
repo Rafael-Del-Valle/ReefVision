@@ -178,6 +178,8 @@ def test_queued_or_incomplete_job_is_not_scored() -> None:
 def test_recorded_segmentation_metrics_do_not_activate_model(monkeypatch) -> None:
     from reefvision.services import segmentation_learning_evaluation as module
 
+    monkeypatch.setattr(module, "unknown_training_exposure", lambda *_args: False)
+
     mask_holdout = holdout()
     session = Mock()
     version = SimpleNamespace(
@@ -223,6 +225,8 @@ def test_recorded_segmentation_metrics_do_not_activate_model(monkeypatch) -> Non
 
 def test_quality_floor_blocks_promotion_eligibility(monkeypatch) -> None:
     from reefvision.services import segmentation_learning_evaluation as module
+
+    monkeypatch.setattr(module, "unknown_training_exposure", lambda *_args: False)
 
     session = Mock()
     session.get.return_value = SimpleNamespace(

@@ -10,6 +10,9 @@ from reefvision.schemas.active_learning import (
     ActiveLearningFeedbackResponse,
     ActiveLearningRoundCreateRequest,
     ActiveLearningRoundResponse,
+    GuidedDecisionRequest,
+    GuidedProgressResponse,
+    GuidedTrainingResponse,
 )
 from reefvision.services.active_learning_rounds import ActiveLearningRoundService
 
@@ -81,3 +84,30 @@ def complete_active_learning_round(
     session: DbSession,
 ) -> ActiveLearningRoundResponse:
     return service(request, session).complete_round(round_id)
+
+
+@router.post(
+    "/active-learning-rounds/{round_id}/prepare-training", response_model=GuidedTrainingResponse
+)
+def prepare_round_training(
+    round_id: str, request: Request, session: DbSession
+) -> GuidedTrainingResponse:
+    return service(request, session).prepare_training(round_id)
+
+
+@router.get(
+    "/active-learning-rounds/{round_id}/guided-progress", response_model=GuidedProgressResponse
+)
+def guided_round_progress(
+    round_id: str, request: Request, session: DbSession
+) -> GuidedProgressResponse:
+    return service(request, session).progress(round_id)
+
+
+@router.post(
+    "/active-learning-rounds/{round_id}/decision", response_model=ActiveLearningRoundResponse
+)
+def record_round_decision(
+    round_id: str, payload: GuidedDecisionRequest, request: Request, session: DbSession
+) -> ActiveLearningRoundResponse:
+    return service(request, session).decide(round_id, payload)

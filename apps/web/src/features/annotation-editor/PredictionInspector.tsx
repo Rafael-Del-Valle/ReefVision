@@ -6,6 +6,7 @@ import {
   type LabelClass,
   type PredictionProposal,
 } from "../../api/client";
+import { EdgePoseReview } from "../pose/EdgePoseReview";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 
 export interface ReviewedPredictionGeometry {
@@ -160,11 +161,13 @@ export function PredictionInspector({
               className="prediction-crop-outline"
             />
           )}
+          <EdgePoseReview evidence={proposal.provenance_json} overlay />
         </svg>
         <figcaption>
           {geometryKind.replaceAll("_", " ")} with contextual padding
         </figcaption>
       </figure>
+      <EdgePoseReview evidence={proposal.provenance_json} />
       <button type="button" className="secondary" onClick={onLocate}>
         Locate on image
       </button>

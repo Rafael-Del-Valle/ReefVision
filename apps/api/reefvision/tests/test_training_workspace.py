@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from reefvision.db.models import DatasetVersion, DatasetVersionItem
 from reefvision.jobs.training import _read_results_csv, _read_results_table, process_training_job
 from reefvision.ml.dependencies import ProviderPreflightReport
 from reefvision.ml.providers import DetectionModelMetadata
@@ -110,11 +111,11 @@ def _patch_training_foundation(monkeypatch: pytest.MonkeyPatch) -> None:
             current_python="3.12.7",
             tested_platform="Windows AMD64",
             current_platform="Windows AMD64",
-            tested_cuda="12.1",
-            current_cuda="12.1",
+            tested_cuda="12.6",
+            current_cuda="12.6",
             automatic_downloads_disabled=True,
             explicit_checkpoint_required=True,
-            requirements_file="requirements/providers-windows-cu121-py312.txt",
+            requirements_file="requirements/providers-windows-cu126-py312.txt",
             package_statuses=(),
             issues=(),
         ),
@@ -518,3 +519,27 @@ def test_training_job_processing_creates_completed_run_and_experiment(
     )
     assert model["metadata_json"]["source_architecture"] == "yolo11x.yaml"
     assert model["metadata_json"]["source_architecture_family"] == "YOLO11"
+
+
+def test_recommended_size_uses_only_frozen_training_sources(client: TestClient) -> None:
+    _, created = _seed_training_dataset(client)
+    app = cast(FastAPI, client.app)
+    with app.state.session_factory() as session:
+        service = TrainingService(session, app.state.settings)
+        version = session.get(DatasetVersion, created["id"])
+        assert version is not None
+        items = service.versions.items_for_version(version.id)
+        for item in items:
+            item.width_px, item.height_px = 191, 128
+        for split in ("test", "validation"):
+            items.append(
+                DatasetVersionItem(
+                    image_id=split,
+                    group_key=split,
+                    snapshot_sha256="f" * 64,
+                    split=split,
+                    width_px=4096,
+                    height_px=2048,
+                )
+            )
+        assert service._dataset_summary(version, items=items).training_long_edge_median_px == 191

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -13,21 +14,24 @@ import threading
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from importlib.metadata import version as distribution_version
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Protocol, TextIO, cast
 
 import uvicorn
 from alembic import command
 from alembic.config import Config
-from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 
 from reefvision.config import Settings, clear_settings_cache, get_settings
+from reefvision.db.legacy_sqlite_lineage import read_migration_heads
 from reefvision.logging_utils import configure_rotating_json_logging
 
 LOGGER = logging.getLogger("reefvision.desktop")
 _WINDOWED_STREAMS: list[TextIO] = []
 SELF_TEST_RESULT_FILENAME = "self-test-result.json"
+WASMTIME_RUNTIME_VERSION = "51.0.0"
 
 
 class SupportsShouldExit(Protocol):
@@ -47,6 +51,8 @@ class DesktopLaunchOptions:
     provider_hardware_acceptance: bool = False
     video_tracking_job: str | None = None
     annotated_video_export_job: str | None = None
+    detector_training_job: str | None = None
+    worker_parent: int | None = None
 
 
 def parse_args(argv: Sequence[str] | None = None) -> DesktopLaunchOptions:
@@ -66,9 +72,8 @@ def parse_args(argv: Sequence[str] | None = None) -> DesktopLaunchOptions:
         "--self-test",
         action="store_true",
         help=(
-            "Validate packaged migrations, ML provider imports, Scale Assistant marker "
-            "runtime, and FastAPI/OpenAPI construction, then exit without starting the "
-            "API server"
+            "Validate packaged migrations, ML provider imports, Scale Assistant markers, "
+            "Wasmtime and FastAPI/OpenAPI construction, then exit without starting the API server"
         ),
     )
     parser.add_argument(
@@ -89,7 +94,23 @@ def parse_args(argv: Sequence[str] | None = None) -> DesktopLaunchOptions:
         default=None,
         help="Process one queued annotated-video export job and exit",
     )
+    parser.add_argument(
+        "--ultralytics-training-job",
+        "--detector-training-job",
+        dest="detector_training_job",
+        help="Process one scheduled Ultralytics detection or instance segmentation fit and exit",
+    )
+    parser.add_argument("--worker-parent", type=int, help=argparse.SUPPRESS)
     namespace = parser.parse_args(argv)
+    if namespace.host != "localhost":
+        try:
+            loopback = ip_address(namespace.host).is_loopback
+        except ValueError:
+            loopback = False
+        if not loopback:
+            parser.error("The desktop API requires a loopback host.")
+    if (namespace.detector_training_job is None) != (namespace.worker_parent is None):
+        parser.error("The training job ID and --worker-parent must be used together")
     return DesktopLaunchOptions(
         host=namespace.host,
         port=namespace.port,
@@ -102,6 +123,8 @@ def parse_args(argv: Sequence[str] | None = None) -> DesktopLaunchOptions:
         provider_hardware_acceptance=namespace.provider_hardware_acceptance,
         video_tracking_job=namespace.video_tracking_job,
         annotated_video_export_job=namespace.annotated_video_export_job,
+        detector_training_job=namespace.detector_training_job,
+        worker_parent=namespace.worker_parent,
     )
 
 
@@ -220,25 +243,30 @@ def start_shutdown_monitor(
     return thread
 
 
-def preload_frozen_windows_scipy_native() -> None:
-    """Initialize native SciPy BLAS and ARPACK before starting the API server.
-
-    Frozen Windows SAM2 imports have stalled while loading native extensions
-    lazily from a request worker. Preload both observed problematic modules
-    on the desktop main thread, before the shutdown-pipe reader starts.
-    Non-frozen and non-Windows Python runtimes remain unchanged.
-    """
-    if sys.platform != "win32" or not is_frozen_bundle():
+def preload_windows_scipy_native() -> None:
+    """Load Windows SciPy extensions before the desktop starts worker threads."""
+    if sys.platform != "win32":
         return
 
-    LOGGER.info("Preloading SciPy BLAS on Windows before shutdown reader starts")
-    from scipy.linalg import blas as scipy_blas  # type: ignore[import-untyped]
+    if is_frozen_bundle():
+        # Packaged SAM2 loads these extensions when a request opens the provider.
+        LOGGER.info("Preloading SciPy BLAS on Windows before shutdown reader starts")
+        from scipy.linalg import blas as scipy_blas  # type: ignore[import-untyped]
 
-    LOGGER.info("SciPy BLAS preloaded: %s", scipy_blas.__name__)
-    LOGGER.info("Preloading SciPy sparse.linalg ARPACK on Windows")
-    from scipy.sparse.linalg import eigsh  # type: ignore[import-untyped]
+        LOGGER.info("SciPy BLAS preloaded: %s", scipy_blas.__name__)
+        LOGGER.info("Preloading SciPy sparse.linalg ARPACK on Windows")
+        from scipy.sparse.linalg import eigsh  # type: ignore[import-untyped]
 
-    LOGGER.info("SciPy ARPACK preloaded: %s", eigsh.__name__)
+        LOGGER.info("SciPy ARPACK preloaded: %s", eigsh.__name__)
+
+    # Paired growth requests use this import in both Windows desktop modes.
+    # A first import on a request worker can stall in native extension loading.
+    try:
+        from scipy.stats import t as student_t  # type: ignore[import-untyped]
+    except ImportError:
+        LOGGER.info("SciPy statistics are unavailable for paired growth intervals")
+    else:
+        LOGGER.info("SciPy paired statistics preloaded: %s", student_t.name)
 
 
 def run_pending_migrations(settings: Settings) -> None:
@@ -246,7 +274,7 @@ def run_pending_migrations(settings: Settings) -> None:
     config = Config(str(alembic_ini))
     config.attributes["configure_logger"] = False
     config.set_main_option("script_location", str(migrations_dir))
-    config.set_main_option("sqlalchemy.url", settings.resolved_database_url)
+    config.set_main_option("sqlalchemy.url", settings.resolved_database_url.replace("%", "%%"))
 
     from reefvision.db.session import create_database_engine
 
@@ -256,11 +284,11 @@ def run_pending_migrations(settings: Settings) -> None:
     engine = create_database_engine(settings)
     try:
         with engine.connect() as connection:
-            current_revision = MigrationContext.configure(connection).get_current_revision()
+            current_heads = read_migration_heads(connection)
     finally:
         engine.dispose()
 
-    if expected_revision is not None and current_revision == expected_revision:
+    if expected_revision is not None and current_heads == (expected_revision,):
         LOGGER.info(
             "Database schema already at Alembic head %s; skipping upgrade",
             expected_revision,
@@ -286,11 +314,52 @@ def require_scale_assistant_marker_runtime() -> None:
         )
 
 
+def require_polars_training_runtime() -> None:
+    """Check the loaded extension before parsing a detector training metrics row."""
+    import polars
+
+    native = sys.modules.get("polars._plr")
+    if native is None or native.__name__ != "_polars_runtime_compat._polars_runtime_compat":
+        raise RuntimeError("Expected polars-runtime-compat for Windows detector training")
+    if distribution_version("polars-runtime-compat") != polars.__version__:
+        raise RuntimeError("Polars native and Python package versions differ")
+    metrics = polars.read_csv(b"epoch,loss\n1,0.25\n")
+    if metrics.rows() != [(1, 0.25)]:
+        raise RuntimeError("Detector metrics CSV self-test failed")
+
+
+def require_wasmtime_runtime() -> str:
+    """Check bundled Wasmtime metadata and execute one built-in known-answer module."""
+    from wasmtime import Config, Engine, Func, Instance, Module, Store
+
+    actual = distribution_version("wasmtime")
+    if actual != WASMTIME_RUNTIME_VERSION:
+        raise RuntimeError(f"Expected Wasmtime {WASMTIME_RUNTIME_VERSION}, found {actual}")
+
+    config = Config()
+    config.consume_fuel = True
+    engine = Engine(config)
+    store = Store(engine)
+    store.set_limits(memory_size=0, table_elements=0, instances=1, tables=0, memories=0)
+    store.set_fuel(100)
+    module = Module(
+        engine,
+        """(module
+            (func (export "add") (param i32 i32) (result i32)
+                local.get 0 local.get 1 i32.add))""",
+    )
+    add = Instance(store, module, []).exports(store)["add"]
+    if not isinstance(add, Func) or add(store, 19, 23) != 42:
+        raise RuntimeError("Packaged Wasmtime did not produce the expected self-test result")
+    return actual
+
+
 def write_self_test_result(
     data_dir: Path,
     *,
     version: str,
     openapi_path_count: int,
+    wasmtime_runtime_version: str,
 ) -> Path:
     """Write deterministic machine-readable evidence for packaged self-test success."""
     result_path = data_dir / SELF_TEST_RESULT_FILENAME
@@ -300,6 +369,7 @@ def write_self_test_result(
         "status": "PASS",
         "application_version": version,
         "openapi_path_count": openapi_path_count,
+        "wasmtime_runtime_version": wasmtime_runtime_version,
     }
     temporary.write_text(
         json.dumps(payload, sort_keys=True) + "\n",
@@ -445,8 +515,10 @@ def run_self_test(settings: Settings) -> int:
     provider_runtime = settings.resolved_data_dir / "provider-runtime-self-test"
     configure_provider_runtime(data_dir=provider_runtime)
     require_all_implemented_providers_ready()
+    require_polars_training_runtime()
     require_scale_assistant_marker_runtime()
     require_annotated_video_encoder_runtime()
+    wasmtime_runtime_version = require_wasmtime_runtime()
     resolve_video_depth_anything_source(settings)
 
     from reefvision.main import create_app
@@ -460,6 +532,7 @@ def run_self_test(settings: Settings) -> int:
         settings.resolved_data_dir,
         version=str(schema["info"]["version"]),
         openapi_path_count=len(paths),
+        wasmtime_runtime_version=wasmtime_runtime_version,
     )
     LOGGER.info(
         "Desktop self-test validated ReefVision version %s; %s OpenAPI paths",
@@ -499,10 +572,18 @@ async def publish_runtime_port_when_ready(
 
 
 async def run_api_server(settings: Settings, options: DesktopLaunchOptions) -> int:
+    from reefvision.api.browser_origin import DesktopHostMiddleware, DesktopSessionMiddleware
     from reefvision.main import create_app
 
     LOGGER.info("Creating FastAPI application instance")
+    session = os.environ.pop("REEFVISION_DESKTOP_SESSION", None)
+    if options.context_file is not None and session is None:
+        raise ValueError("Desktop mode requires a matching application launcher")
     app = create_app(settings)
+    if session is not None:
+        app.add_middleware(DesktopSessionMiddleware, secret=session)
+    else:
+        app.add_middleware(DesktopHostMiddleware)
     config = uvicorn.Config(
         app,
         host=settings.api_host,
@@ -550,6 +631,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
             return run_packaged_provider_acceptance(settings)
+        if options.detector_training_job is not None and options.worker_parent is not None:
+            from reefvision.jobs.detector_training_process import run_child
+
+            return run_child(settings, options.detector_training_job, options.worker_parent)
         if options.video_tracking_job is not None:
             LOGGER.info(
                 "Running isolated video-tracking worker for job %s",
@@ -568,9 +653,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 settings,
                 options.annotated_video_export_job,
             )
-        preload_frozen_windows_scipy_native()
+        preload_windows_scipy_native()
         configure_windows_event_loop_policy()
         LOGGER.info("Loading FastAPI application factory")
+        if sys.platform == "win32" and not is_frozen_bundle():
+            # A peer reset can leave Proactor transports attached (CPython issue 160429).
+            # Use the desktop selector loop for this server while preserving the process policy.
+            with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+                return runner.run(run_api_server(settings, options))
         return asyncio.run(run_api_server(settings, options))
     except Exception:
         LOGGER.exception("ReefVision desktop API failed to start")
@@ -578,4 +668,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    if len(sys.argv) >= 4 and sys.argv[1] == "--automation-cli-output" and sys.argv[3] == "--":
+        ensure_standard_streams()
+        from reefvision.automation_cli import main as automation_main
+
+        raise SystemExit(automation_main(sys.argv[4:], output=Path(sys.argv[2])))
+    if len(sys.argv) == 3 and sys.argv[1] == "--plugin-worker":
+        from reefvision.ml.plugin_worker import run_plugin_worker
+
+        run_plugin_worker(Path(sys.argv[2]))
+        raise SystemExit(0)
     raise SystemExit(main())

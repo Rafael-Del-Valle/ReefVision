@@ -1,6 +1,7 @@
 """Frozen holdout comparison and explicit deployment contracts."""
 
-from typing import Literal
+from datetime import datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -12,6 +13,7 @@ class LearningEvaluationRequest(BaseModel):
     dataset_version_id: str
     candidate_model_id: str
     incumbent_model_id: str | None = None
+    external_incumbent_diagnostic: bool = False
     split: Literal["validation", "test"] = "validation"
     minimum_images: int = Field(default=3, ge=2)
     minimum_objects_per_class: int = Field(default=5, ge=2)
@@ -37,6 +39,17 @@ class LearningEvaluationResponse(BaseModel):
             "Uncertainty calibration and independent external test evaluation are not provided.",
         ]
     )
+
+
+class CheckpointEvaluationSummary(BaseModel):
+    id: str
+    status: str
+    split: str
+    created_at: datetime
+    image_count: int | None
+    candidate_metrics: dict[str, Any] | None
+    blockers: list[str]
+    error_message: str | None
 
 
 class LearningDeploymentResponse(BaseModel):

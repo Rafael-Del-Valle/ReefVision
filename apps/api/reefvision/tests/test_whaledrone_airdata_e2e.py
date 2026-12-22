@@ -17,8 +17,9 @@ from reefvision.config import Settings
 from reefvision.db.base import Base
 from reefvision.db.session import create_database_engine, create_session_factory
 from reefvision.geospatial.geodesy import geodesic_distance_m
+from reefvision.geospatial.models import TelemetryProvenance, TelemetrySample
 from reefvision.geospatial.projection import SurfaceReference
-from reefvision.geospatial.synchronization import IndexedTelemetrySource
+from reefvision.geospatial.synchronization import IndexedTelemetrySource, PreferredTelemetrySource
 from reefvision.geospatial.validation import (
     GeoreferenceValidationPoint,
     evaluate_georeferencing,
@@ -49,6 +50,32 @@ CLIPS: dict[str, dict[str, str | int]] = {
 }
 _VIDEO_CLOCK = re.compile(r"DJI_(\d{14})_")
 _CET = timezone(timedelta(hours=1))
+
+
+def _assert_pose_matches_source(
+    merged: TelemetrySample,
+    provenance: TelemetryProvenance,
+    reference: TelemetrySample,
+    source_name: str,
+) -> None:
+    assert (
+        provenance.position_source,
+        provenance.relative_altitude_source,
+        provenance.gimbal_yaw_source,
+        provenance.gimbal_pitch_source,
+        provenance.gimbal_roll_source,
+    ) == (source_name,) * 5
+    for field in (
+        "latitude",
+        "longitude",
+        "relative_altitude_m",
+        "gimbal_yaw_deg",
+        "gimbal_pitch_deg",
+        "gimbal_roll_deg",
+    ):
+        raw_value = getattr(reference, field)
+        assert raw_value is not None, field
+        assert getattr(merged, field) == raw_value, field
 
 
 def _blank(value: object) -> bool:
@@ -485,8 +512,16 @@ def test_whaledrone_airdata_end_to_end(
             provenance: Counter[tuple[str | None, ...]] = Counter()
             yaw_errors: list[float] = []
             pitch_errors: list[float] = []
+            flight_yaw_errors: list[float] = []
+            flight_pitch_errors: list[float] = []
             height_errors: list[float] = []
             sync_errors: list[float] = []
+            aligned_flight_log = PreferredTelemetrySource(
+                srt=None,
+                airdata=airdata_source,
+                airdata_time_offset_s=offset_s,
+                airdata_time_offset_evidence=evidence,
+            )
             for observation in projected:
                 prov = observation.telemetry_provenance
                 assert prov is not None
@@ -498,18 +533,43 @@ def test_whaledrone_airdata_end_to_end(
                     prov.gimbal_roll_source,
                 )
                 provenance[sources] += 1
-                assert sources == ("airdata",) * 5
                 assert observation.telemetry is not None
                 assert observation.sync_error_s is not None
+                assert observation.video_time_s is not None
+                video_time = observation.video_time_s
+                raw_srt = srt_source.sample_for_time(video_time, max_delta_s=0.100)
+                assert raw_srt is not None
+                _assert_pose_matches_source(observation.telemetry, prov, raw_srt.sample, "dji_srt")
+
+                # At the same video instant, independently verify the aligned fallback
+                # against flight-relative time when no SRT measurements are supplied.
+                raw_air = airdata_source.sample_for_time(video_time + offset_s)
+                fallback = aligned_flight_log.sample_for_time(video_time)
+                assert (
+                    raw_air is not None and fallback is not None and fallback.provenance is not None
+                )
+                _assert_pose_matches_source(
+                    fallback.sample, fallback.provenance, raw_air.sample, "airdata"
+                )
+                assert prov.airdata_time_offset_s == pytest.approx(offset_s)
+                assert prov.airdata_time_offset_evidence == evidence
                 sync_errors.append(observation.sync_error_s)
 
                 expected = reference[observation.point.point_id]
                 expected_yaw = expected["yaw_deg"]
+                if expected_yaw is not None and fallback.sample.gimbal_yaw_deg is not None:
+                    flight_yaw_errors.append(
+                        _angle_error_deg(fallback.sample.gimbal_yaw_deg, expected_yaw)
+                    )
                 if expected_yaw is not None and observation.telemetry.gimbal_yaw_deg is not None:
                     yaw_errors.append(
                         _angle_error_deg(observation.telemetry.gimbal_yaw_deg, expected_yaw)
                     )
                 expected_pitch = observation.point.reference_pitch_deg
+                if expected_pitch is not None and fallback.sample.gimbal_pitch_deg is not None:
+                    flight_pitch_errors.append(
+                        abs(fallback.sample.gimbal_pitch_deg - expected_pitch)
+                    )
                 if (
                     expected_pitch is not None
                     and observation.telemetry.gimbal_pitch_deg is not None
@@ -529,10 +589,14 @@ def test_whaledrone_airdata_end_to_end(
                 "unique_frames_projected": len(unique_frames),
                 "mean_sync_error_ms": mean(sync_errors) * 1000.0,
                 "max_sync_error_ms": max(sync_errors) * 1000.0,
-                "mean_airdata_vs_dvm_yaw_error_deg": mean(yaw_errors),
-                "max_airdata_vs_dvm_yaw_error_deg": max(yaw_errors),
-                "mean_airdata_vs_dvm_pitch_error_deg": mean(pitch_errors),
-                "max_airdata_vs_dvm_pitch_error_deg": max(pitch_errors),
+                "mean_resolved_vs_dvm_yaw_error_deg": mean(yaw_errors),
+                "max_resolved_vs_dvm_yaw_error_deg": max(yaw_errors),
+                "mean_resolved_vs_dvm_pitch_error_deg": mean(pitch_errors),
+                "max_resolved_vs_dvm_pitch_error_deg": max(pitch_errors),
+                "mean_airdata_vs_dvm_yaw_error_deg": mean(flight_yaw_errors),
+                "max_airdata_vs_dvm_yaw_error_deg": max(flight_yaw_errors),
+                "mean_airdata_vs_dvm_pitch_error_deg": mean(flight_pitch_errors),
+                "max_airdata_vs_dvm_pitch_error_deg": max(flight_pitch_errors),
                 "mean_resolved_vs_dvm_height_error_m": mean(height_errors),
                 "max_resolved_vs_dvm_height_error_m": max(height_errors),
                 "geolocation": report.statistics.model_dump(mode="json"),
@@ -549,33 +613,23 @@ def test_whaledrone_airdata_end_to_end(
             assert height_errors
 
             summaries[clip_key] = {
+                **diagnostics,
                 "video": video_name,
                 "dvm_video": dvm_video,
                 "video_metadata_source": video_metadata_source,
                 "fps": fps,
-                "airdata_time_offset_s": offset_s,
                 "airdata_clock_diagnostics": clock_diagnostics,
-                "source_telemetry_alignment": source_alignment,
                 "persisted_alignment_evidence": evidence,
                 "srt_sample_count": len(srt_source.samples),
                 "airdata_sample_count": persisted.airdata_telemetry.sample_count,
                 "point_rows_projected": len(projected),
-                "unique_frames_projected": len(unique_frames),
                 "unique_frames_excluded_outside_srt": excluded_frame_count,
-                "mean_sync_error_ms": mean(sync_errors) * 1000.0,
-                "max_sync_error_ms": max(sync_errors) * 1000.0,
-                "mean_airdata_vs_dvm_yaw_error_deg": mean(yaw_errors),
-                "max_airdata_vs_dvm_yaw_error_deg": max(yaw_errors),
-                "mean_airdata_vs_dvm_pitch_error_deg": mean(pitch_errors),
-                "max_airdata_vs_dvm_pitch_error_deg": max(pitch_errors),
-                "mean_resolved_vs_dvm_height_error_m": mean(height_errors),
-                "max_resolved_vs_dvm_height_error_m": max(height_errors),
-                "geolocation": report.statistics.model_dump(mode="json"),
                 "reference_agreement_status": "MEASURED_NOT_ACCEPTANCE_GATED",
                 "reference_kind": "DVM-derived coordinates, not independent surveyed ground truth",
                 "critical_field_provenance": {
                     "|".join(str(item) for item in key): value for key, value in provenance.items()
                 },
+                "aligned_airdata_fallback_rows_checked": len(projected),
             }
 
         destination = Path(__file__).resolve().parents[4] / ".artifacts" / "whaledrone-airdata-e2e"

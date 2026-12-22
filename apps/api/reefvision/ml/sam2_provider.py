@@ -13,6 +13,7 @@ from reefvision.ml.model_bundles import (
     extracted_transformers_bundle,
     inspect_transformers_bundle,
 )
+from reefvision.ml.optional_transformers_runtime import prepare_inference_model
 from reefvision.ml.providers import (
     AssistModelMetadata,
     AssistPrediction,
@@ -99,7 +100,7 @@ class TransformersSam2AssistProvider:
                 model_root,
                 local_files_only=True,
             )
-            model = model.to(resolved_device).eval()
+            model = prepare_inference_model(model, resolved_device)
         except Exception as exc:
             raise ValidationError(f"Could not load the local SAM2 bundle: {exc}") from exc
         self._processor = processor

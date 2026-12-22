@@ -1,7 +1,7 @@
 {
   "name": "@reefvision/web",
   "private": true,
-  "version": "1.0.3",
+  "version": "2.0.6",
   "type": "module",
   "scripts": {
     "dev": "tauri dev",
@@ -9,6 +9,8 @@
     "preview": "vite preview --config vite.config.mjs --configLoader runner",
     "desktop:dev": "tauri dev",
     "desktop:build": "tauri build --bundles msi",
+    "desktop:compile": "tauri build --no-bundle",
+    "desktop:bundle": "tauri bundle --bundles msi",
     "lockfile:check": "node ./scripts/check-lockfile.mjs",
     "typecheck": "tsc -b --pretty false",
     "test": "vitest run --config vite.config.mjs --configLoader runner",
@@ -45,10 +47,17 @@
     "vitest": "^4.1.11"
   },
   "engines": {
-    "node": ">=22",
+    "node": ">=22 <25",
     "npm": ">=10"
   },
   "allowScripts": {
     "esbuild@0.25.12": true
-  }
+  },
+  "author": "Rafael Del Valle",
+  "maintainers": [
+    {
+      "name": "Rafael Del Valle"
+    }
+  ],
+  "license": "AGPL-3.0-only"
 }

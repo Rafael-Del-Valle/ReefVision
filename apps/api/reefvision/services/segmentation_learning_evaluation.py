@@ -33,7 +33,11 @@ from reefvision.services.segmentation_scoring import (
     ScoredSegmentationHoldout,
     score_segmentation_holdout,
 )
-from reefvision.storage.learning_evaluation import verify_learning_content
+from reefvision.services.training_exposure import (
+    EXTERNAL_EXPOSURE_WARNING,
+    unknown_training_exposure,
+)
+from reefvision.storage.checkpoint_approvals import verified_registered_checkpoint
 from reefvision.storage.projects import resolve_managed_project_path
 from reefvision.storage.segmentation_metric_masks import MAX_MASK_PNG_BYTES
 
@@ -53,6 +57,7 @@ class SegmentationLearningEvaluationService:
         holdout: SegmentationHoldout,
         *,
         same_dataset_required: bool,
+        external_incumbent_diagnostic: bool = False,
     ) -> ModelRegistration:
         model = self.session.get(ModelRegistration, model_id)
         if (
@@ -62,9 +67,14 @@ class SegmentationLearningEvaluationService:
             or model.task != "segment"
         ):
             raise NotFoundError("Registered project segmentation model not found")
-        verify_learning_content(self.settings, model.managed_path, model.sha256)
+        try:
+            verified_registered_checkpoint(self.settings, model)
+        except ConflictError as exc:
+            raise ValidationError(str(exc)) from exc
         run_id = (model.metadata_json or {}).get("source_training_run_id")
         if not isinstance(run_id, str) or not run_id:
+            if external_incumbent_diagnostic and not same_dataset_required:
+                return model
             raise ValidationError("Segmentation model is missing verified training lineage")
         run = self.session.get(TrainingRun, run_id)
         if (
@@ -161,6 +171,7 @@ class SegmentationLearningEvaluationService:
         inference_job_id: str,
         *,
         require_same_dataset: bool,
+        external_incumbent_diagnostic: bool = False,
         expected_parent_job_id: str | None,
     ) -> ScoredSegmentationHoldout:
         model = self._model(
@@ -169,6 +180,7 @@ class SegmentationLearningEvaluationService:
             dataset_version.id,
             holdout,
             same_dataset_required=require_same_dataset,
+            external_incumbent_diagnostic=external_incumbent_diagnostic,
         )
         job = self._job(
             project_id,
@@ -229,6 +241,11 @@ class SegmentationLearningEvaluationService:
         """
         if bool(incumbent_model_id) != bool(incumbent_job_id):
             raise ValidationError("Incumbent segmentation model and job must be supplied together")
+        external_diagnostic = bool(
+            existing_record and existing_record.request_json.get("external_incumbent_diagnostic")
+        )
+        if external_diagnostic and (split != "validation" or not incumbent_model_id):
+            raise ConflictError("External-incumbent diagnostics require a paired validation split")
         if existing_record is not None:
             original = existing_record.request_json or {}
             if (
@@ -298,6 +315,7 @@ class SegmentationLearningEvaluationService:
                 incumbent_model_id,
                 incumbent_job_id,
                 require_same_dataset=False,
+                external_incumbent_diagnostic=external_diagnostic,
                 expected_parent_job_id=existing_record.id if existing_record is not None else None,
             )
             if incumbent_model_id is not None and incumbent_job_id is not None
@@ -339,6 +357,13 @@ class SegmentationLearningEvaluationService:
         blockers: list[str] = []
         if not eligible:
             blockers.append("Candidate does not meet the held-out mask AP50 or count-error policy")
+        if external_diagnostic or any(
+            unknown_training_exposure(self.session, self.session.get(ModelRegistration, model_id))
+            for model_id in (candidate_model_id, incumbent_model_id)
+            if model_id
+        ):
+            blockers.append(EXTERNAL_EXPOSURE_WARNING)
+            eligible = False
         now = datetime.now(UTC)
         record = existing_record or Job(
             project_id=project_id,
@@ -351,6 +376,7 @@ class SegmentationLearningEvaluationService:
         record.completed_at = now
         record.request_json = {
             "task": "segment",
+            "external_incumbent_diagnostic": external_diagnostic,
             "dataset_version_id": dataset_version_id,
             "manifest_sha256": version.manifest_sha256,
             "split": split,

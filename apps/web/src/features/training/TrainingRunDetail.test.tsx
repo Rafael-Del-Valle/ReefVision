@@ -83,6 +83,66 @@ const run: TrainingRun = {
 };
 
 describe("TrainingRunDetail", () => {
+  it("explains a GPU memory failure and preserves the provider error", () => {
+    const props = {
+      registering: false,
+      onCancel: vi.fn(),
+      onRegister: vi.fn(),
+    };
+    const failed = {
+      ...run,
+      status: "failed",
+      stage: "failed",
+      device: "cuda:0",
+    };
+    const error = "CUDA out of memory. Tried to allocate 256.00 MiB.";
+    const ui = render(
+      <TrainingRunDetail
+        {...props}
+        run={{ ...failed, error_message: error }}
+      />,
+    );
+    expect(screen.getByText(error)).toBeInTheDocument();
+    expect(screen.getByText(/smaller batch size/i)).toBeInTheDocument();
+    ui.rerender(
+      <TrainingRunDetail
+        {...props}
+        run={{ ...failed, error_message: "CPU out of memory." }}
+      />,
+    );
+    expect(screen.queryByText(/smaller batch size/i)).toBeNull();
+  });
+
+  it("estimates remaining epochs only from aligned provider timings", () => {
+    const live = {
+      ...run,
+      status: "training",
+      progress_epoch: 2,
+      progress_total_epochs: 6,
+      metrics_history: { epoch: [1, 2], time: [12, 22] },
+    };
+    const ui = render(
+      <TrainingRunDetail
+        run={live}
+        registering={false}
+        onCancel={vi.fn()}
+        onRegister={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText(/Estimated epoch time remaining/),
+    ).toHaveTextContent("40 s");
+    ui.rerender(
+      <TrainingRunDetail
+        run={{ ...live, progress_epoch: 3 }}
+        registering={false}
+        onCancel={vi.fn()}
+        onRegister={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(/Estimated epoch time remaining/)).toBeNull();
+  });
+
   it("requests the live PowerShell monitor through the desktop runtime helper", async () => {
     vi.spyOn(runtime, "getRuntimeContext").mockReturnValue({
       apiBaseUrl: "http://127.0.0.1:8000/api/v1",
@@ -131,6 +191,31 @@ describe("TrainingRunDetail", () => {
     ).toBeEnabled();
   });
 
+  it("downloads checkpoints and run artifacts in the authenticated desktop window", () => {
+    render(
+      <TrainingRunDetail
+        run={run}
+        registering={false}
+        onCancel={vi.fn()}
+        onRegister={vi.fn()}
+      />,
+    );
+    for (const [label, filename, index] of [
+      ["Best checkpoint", "best.pt", 1],
+      ["Last checkpoint", "last.pt", 2],
+      ["results.csv", "results.csv", 0],
+      ["best.pt", "best.pt", 1],
+      ["last.pt", "last.pt", 2],
+    ] as const) {
+      const link = screen.getByText(label).closest("a");
+      expect(link).toHaveAttribute("download", filename);
+      expect(link).not.toHaveAttribute("target");
+      expect(link?.getAttribute("href")).toMatch(
+        new RegExp(`/training-runs/run-1/artifacts/${index}$`),
+      );
+    }
+  });
+
   it("shows every available detection, segmentation, and validation metric", () => {
     render(
       <TrainingRunDetail
@@ -174,5 +259,51 @@ describe("TrainingRunDetail", () => {
     expect(
       screen.getByRole("img", { name: /val dfl loss across 2 epochs/i }),
     ).toBeInTheDocument();
+  });
+
+  it("shows ReefPose losses, best checkpoint state, device, and resume action", async () => {
+    const onResume = vi.fn();
+    render(
+      <TrainingRunDetail
+        run={{
+          ...run,
+          task: "pose",
+          provider_id: "reefpose",
+          architecture: "reefpose-s",
+          status: "cancelled",
+          stage: "cancelled",
+          device: "cuda",
+          precision: "amp",
+          progress_epoch: 2,
+          metrics_history: {
+            epoch: [1, 2, 3],
+            train_loss: [2.1, 1.4, 1.2],
+            validation_loss: [2.0, 1.1, 1.5],
+            selection_loss: [2.0, 1.1, 1.5],
+            learning_rate: [0.0003, 0.0002, 0.0001],
+          },
+          artifact_manifest: {
+            ...run.artifact_manifest,
+            resume_checkpoint_path: "projects/project-1/runs/run-1/last.pt",
+          },
+        }}
+        registering={false}
+        onCancel={vi.fn()}
+        onRegister={vi.fn()}
+        onResume={onResume}
+      />,
+    );
+
+    expect(screen.getByText("Best epoch").parentElement).toHaveTextContent("2");
+    expect(
+      screen.getAllByText("Device / precision")[0].parentElement,
+    ).toHaveTextContent("cuda / amp");
+    expect(
+      screen.getByRole("img", { name: /validation loss across 3 epochs/i }),
+    ).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Resume from checkpoint" }),
+    );
+    expect(onResume).toHaveBeenCalledTimes(1);
   });
 });

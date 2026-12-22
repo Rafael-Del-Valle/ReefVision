@@ -18,8 +18,10 @@ from reefvision.ml.video_tracking import (
 )
 from reefvision.schemas.georeferenced_observation import BoundingBoxPixels
 from reefvision.services import video_assets as video_assets_module
+from reefvision.storage.models import hash_model_file
 from reefvision.storage.projects import resolve_managed_project_path
 from reefvision.tests.test_annotations import create_project
+from reefvision.tests.test_model_inference import approve_generated_checkpoint
 
 
 class FakeVideoTrackingProvider:
@@ -179,6 +181,53 @@ def test_managed_video_import_extraction_and_track_analytics(
     assert stale.status_code == 422
 
 
+def test_explicit_vfr_keyframe_timestamps_drive_interpolation_and_speed(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = create_project(client, "Variable frame rate track")
+    video = _import_video(client, str(project["id"]), monkeypatch)
+    classes = cast(list[dict[str, object]], project["label_classes"])
+    base = {
+        "label_class_id": str(classes[0]["id"]),
+        "interpolation": "linear",
+        "status": "verified",
+    }
+    partial = client.post(
+        f"/api/v1/videos/{video['id']}/tracks",
+        json={
+            **base,
+            "keyframes": [
+                {"frame": 0, "timestamp_seconds": 0, "bbox": [10, 10, 20, 10]},
+                {"frame": 10, "bbox": [30, 10, 20, 10]},
+            ],
+        },
+    )
+    assert partial.status_code == 422
+
+    created = client.post(
+        f"/api/v1/videos/{video['id']}/tracks",
+        json={
+            **base,
+            "keyframes": [
+                {"frame": 0, "timestamp_seconds": 0, "bbox": [10, 10, 20, 10]},
+                {"frame": 10, "timestamp_seconds": 2, "bbox": [30, 10, 20, 10]},
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["keyframes_json"][1]["timestamp_seconds"] == 2
+
+    interpolation = client.get(f"/api/v1/video-tracks/{created.json()['id']}/interpolation")
+    assert interpolation.status_code == 200, interpolation.text
+    assert interpolation.json()["frames"][5]["timestamp_seconds"] == pytest.approx(1)
+
+    analytics = client.get(f"/api/v1/video-tracks/{created.json()['id']}/analytics")
+    assert analytics.status_code == 200, analytics.text
+    assert analytics.json()["duration_seconds"] == pytest.approx(2)
+    assert analytics.json()["mean_speed_pixels_per_second"] == pytest.approx(10)
+
+
 def test_fake_detector_tracker_creates_editable_machine_track(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -202,7 +251,7 @@ def test_fake_detector_tracker_creates_editable_machine_track(
                 display_name="Fish detector",
                 source_filename="fish.pt",
                 managed_path=managed_relative,
-                sha256="a" * 64,
+                sha256=hash_model_file(managed_path)[0],
                 file_size_bytes=len(b"fake-detector"),
                 framework="ultralytics",
                 task="detect",
@@ -214,6 +263,9 @@ def test_fake_detector_tracker_creates_editable_machine_track(
             )
         )
         session.commit()
+    approve_generated_checkpoint(
+        client, str(project["id"]), model_id, hash_model_file(managed_path)[0]
+    )
 
     monkeypatch.setattr(
         tracking_module,
@@ -708,7 +760,7 @@ def test_task12b_tracking_job_persists_geographic_observations(
                 display_name="Task 12B detector",
                 source_filename="task12b.pt",
                 managed_path=managed_relative,
-                sha256="c" * 64,
+                sha256=hash_model_file(managed_path)[0],
                 file_size_bytes=len(b"fake-detector"),
                 framework="ultralytics",
                 task="detect",
@@ -728,6 +780,9 @@ def test_task12b_tracking_job_persists_geographic_observations(
             )
         )
         session.commit()
+    approve_generated_checkpoint(
+        client, str(project["id"]), model_id, hash_model_file(managed_path)[0]
+    )
 
     monkeypatch.setattr(
         tracking_module,
@@ -852,7 +907,7 @@ def test_task20c_tracking_without_georeferencing_readiness_creates_no_coordinate
                 display_name="Fish detector",
                 source_filename="fish.pt",
                 managed_path=managed_relative,
-                sha256="a" * 64,
+                sha256=hash_model_file(managed_path)[0],
                 file_size_bytes=len(b"fake-detector"),
                 framework="ultralytics",
                 task="detect",
@@ -864,6 +919,9 @@ def test_task20c_tracking_without_georeferencing_readiness_creates_no_coordinate
             )
         )
         session.commit()
+    approve_generated_checkpoint(
+        client, str(project["id"]), model_id, hash_model_file(managed_path)[0]
+    )
 
     monkeypatch.setattr(
         tracking_module,

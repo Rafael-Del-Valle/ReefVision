@@ -13,14 +13,20 @@ from typing import Any, cast
 from uuid import uuid4
 
 from PIL import Image, UnidentifiedImageError
+from pydantic import ValidationError as SchemaValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from reefvision.config import Settings
 from reefvision.db.models import ImageAsset, Job, ModelRegistration, PredictionProposal, Project
-from reefvision.domain.errors import ValidationError
-from reefvision.ml.provider_hub import detection_provider_for_name
-from reefvision.ml.providers import DetectionPrediction, DetectionProvider, DetectionSettings
+from reefvision.domain.errors import ReefVisionError, ValidationError
+from reefvision.ml.provider_hub import detection_provider_for_name, require_image_inference_provider
+from reefvision.ml.providers import (
+    DetectionPrediction,
+    DetectionProvider,
+    DetectionSettings,
+    PoseKeypointPrediction,
+)
 from reefvision.ml.segmentation import (
     SegmentationPrediction,
     SegmentationProvider,
@@ -31,8 +37,19 @@ from reefvision.ml.semantic_segmentation import (
     semantic_provider_for_name,
 )
 from reefvision.repositories.images import ImageRepository
+from reefvision.repositories.jobs import paired_owner_active
 from reefvision.repositories.models import ModelRepository
+from reefvision.schemas.image_adjustments_v18 import ImageAdjustmentPin
+from reefvision.schemas.models import DetectionTiling, InferenceSourcePins
 from reefvision.services.annotations import _polygon_area, _polygon_self_intersects
+from reefvision.services.image_adjustments_v18 import (
+    ImageAdjustmentService,
+    adjusted_input_provenance,
+)
+from reefvision.services.images import ImageService
+from reefvision.services.inference_pins import verify_inference_pins
+from reefvision.services.model_runtime import verify_checkpoint, verify_queued_selection
+from reefvision.storage.checkpoint_approvals import verified_registered_checkpoint
 from reefvision.storage.projects import resolve_managed_project_path
 
 
@@ -48,6 +65,7 @@ def _validate_model_prediction(
     confidence: float,
     box: Any,
     polygon: list[list[float]] | None = None,
+    keypoints: tuple[PoseKeypointPrediction, ...] | None = None,
 ) -> None:
     coordinates = (
         float(box.x_min),
@@ -72,6 +90,28 @@ def _validate_model_prediction(
     numeric_confidence = float(confidence)
     if not isfinite(numeric_confidence) or not 0.0 <= numeric_confidence <= 1.0:
         raise ValidationError("Model prediction confidence must be finite and between 0 and 1")
+
+    for keypoint in keypoints or ():
+        if not keypoint.landmark_id.strip() or not keypoint.name.strip():
+            raise ValidationError("Pose landmarks must include stable IDs and names")
+        if keypoint.occurrence_index < 0:
+            raise ValidationError("Pose landmark occurrence indices cannot be negative")
+        if keypoint.visibility_state not in {
+            "absent",
+            "occluded",
+            "visible",
+            "uncertain",
+            "out_of_frame",
+        }:
+            raise ValidationError("Pose landmark visibility state is invalid")
+        if not isfinite(keypoint.confidence) or not 0 <= keypoint.confidence <= 1:
+            raise ValidationError("Pose landmark confidence must be finite and between 0 and 1")
+        if not isfinite(keypoint.x) or not isfinite(keypoint.y):
+            raise ValidationError("Pose landmark coordinates must be finite")
+        if keypoint.visibility_state not in {"absent", "out_of_frame"} and not (
+            0 <= keypoint.x <= image.width_px and 0 <= keypoint.y <= image.height_px
+        ):
+            raise ValidationError("Pose landmarks must remain inside the source image")
 
     if polygon is None:
         return
@@ -109,6 +149,29 @@ def _validate_model_prediction(
         raise _InvalidSegmentationPolygonError(
             "Segmentation prediction polygons must have positive area"
         )
+
+
+def _pose_prediction_provenance(
+    keypoints: tuple[PoseKeypointPrediction, ...] | None,
+    pose_schema: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if not keypoints:
+        return {}
+    return {
+        "pose_landmarks": [
+            {
+                "landmark_id": item.landmark_id,
+                "semantic_label": item.name,
+                "occurrence_index": item.occurrence_index,
+                "x": item.x,
+                "y": item.y,
+                "confidence": item.confidence,
+                "visibility_state": item.visibility_state,
+            }
+            for item in keypoints
+        ],
+        "pose_schema": dict(pose_schema or {}),
+    }
 
 
 def _cleanup_pending_job_proposals(
@@ -272,14 +335,31 @@ def _semantic_proposals(
     return proposals
 
 
+def _paired_owner_stopped(session: Session, job: Job) -> bool:
+    owner = job.request_json.get("paired_owner_run_id")
+    return owner is not None and (
+        not isinstance(owner, str)
+        or job.request_json.get("evaluation_only") is not True
+        or not paired_owner_active(session, job.project_id, owner)
+    )
+
+
 def process_inference_job(
     settings: Settings,
     factory: sessionmaker[Session],
     job_id: str,
 ) -> bool:
+    adjustment_path: Path | None = None
+    adjustment_provenance: dict[str, Any] | None = None
     with factory() as session:
         job = session.get(Job, job_id)
         if job is None or job.job_type != "inference" or job.status != "queued":
+            return False
+        if _paired_owner_stopped(session, job):
+            job.status = "cancelled"
+            job.completed_at = _utc_now()
+            job.error_message = "Paired comparison stopped"
+            session.commit()
             return False
         job.status = "running"
         job.started_at = _utc_now()
@@ -287,14 +367,65 @@ def process_inference_job(
         session.commit()
         request = dict(job.request_json)
         model = _model(session, str(request["model_id"]))
-        model_path = resolve_managed_project_path(settings, model.managed_path)
         image_ids = [str(image_id) for image_id in request["image_ids"]]
+        model_task = str(request.get("model_task") or model.task or "detect")
+        try:
+            require_image_inference_provider(model.provider_name, model_task)
+            if model.project_id != job.project_id:
+                raise ValidationError("The inference checkpoint must belong to the job project")
+            model_path = verified_registered_checkpoint(settings, model)
+            tiling = (
+                DetectionTiling.model_validate(request["tiling"]) if "tiling" in request else None
+            )
+            if tiling is not None and (
+                model.provider_name != "ultralytics"
+                or model.task != "detect"
+                or model_task != "detect"
+                or "runtime_selection_id" in request
+            ):
+                raise ValidationError(
+                    "Queued tiling is incompatible with the model or reviewed selection"
+                )
+            verify_queued_selection(session, settings, model.project_id, request)
+            if "source_pins" in request:
+                verify_inference_pins(
+                    settings,
+                    model,
+                    ImageRepository(session).list_by_ids(image_ids),
+                    InferenceSourcePins.model_validate(request["source_pins"]),
+                )
+            if "image_adjustment" in request:
+                if len(image_ids) != 1 or model.project_id != job.project_id:
+                    raise ValidationError(
+                        "Adjusted inference requires one original from the model's project"
+                    )
+                pin = ImageAdjustmentPin.model_validate(request["image_adjustment"])
+                verify_checkpoint(
+                    settings,
+                    model,
+                    str(request.get("checkpoint_sha256", "")),
+                    model.file_size_bytes,
+                )
+                adjustment_path, adjustment = ImageAdjustmentService(
+                    session, settings
+                ).verified_input(
+                    model.project_id,
+                    image_ids[0],
+                    pin,
+                )
+                adjustment_provenance = adjusted_input_provenance(adjustment)
+        except (ReefVisionError, SchemaValidationError) as exc:
+            job.status = "failed"
+            job.error_message = str(exc)
+            job.completed_at = _utc_now()
+            session.commit()
+            return False
         inference_settings = DetectionSettings(
             confidence_threshold=float(request["confidence_threshold"]),
             iou_threshold=float(request["iou_threshold"]),
             device=str(request.get("device", "auto")),
+            tiling=tiling,
         )
-        model_task = str(request.get("model_task") or model.task or "detect")
         provider_name = model.provider_name
         provider_version = model.provider_version
         model_id = model.id
@@ -316,7 +447,7 @@ def process_inference_job(
     semantic_provider = None
     if model_task == "segment":
         provider = segmentation_provider_for_name(provider_name)
-    elif model_task == "detect":
+    elif model_task in {"detect", "pose"}:
         provider = detection_provider_for_name(provider_name)
     elif model_task == SEMANTIC_SEGMENTATION_TASK:
         semantic_provider = semantic_provider_for_name(provider_name)
@@ -352,7 +483,7 @@ def process_inference_job(
                 job = session.get(Job, job_id)
                 if job is None:
                     return False
-                if job.status == "cancel_requested":
+                if job.status == "cancel_requested" or _paired_owner_stopped(session, job):
                     job.status = "cancelled"
                     job.completed_at = _utc_now()
                     session.commit()
@@ -361,7 +492,13 @@ def process_inference_job(
                 project = session.get(Project, project_id)
                 if image is None or project is None:
                     raise ValidationError("The inference job references a missing image or project")
-                image_path = resolve_managed_project_path(settings, image.managed_path)
+                image_path = adjustment_path or resolve_managed_project_path(
+                    settings, image.managed_path
+                )
+                if adjustment_path is None and (image.metadata_json or {}).get("format") == "MPO":
+                    # Feed the same raw primary pixels used by the annotation canvas
+                    # to every provider, independent of its multi-picture decoder.
+                    image_path, _ = ImageService(session, settings).display_path_for_image(image)
                 invalid_prediction_errors: list[str] = []
 
                 if semantic_provider is not None:
@@ -419,6 +556,7 @@ def process_inference_job(
                                 confidence=prediction.confidence,
                                 box=prediction.box,
                                 polygon=polygon,
+                                keypoints=getattr(prediction, "keypoints", None),
                             )
                         except _InvalidSegmentationPolygonError as exc:
                             invalid_prediction_errors.append(
@@ -454,6 +592,7 @@ def process_inference_job(
                                     "iou_threshold": inference_settings.iou_threshold,
                                     "device": inference_settings.device,
                                     "task": model_task,
+                                    **({"tiling": tiling.model_dump()} if tiling else {}),
                                 },
                                 provenance_json={
                                     "provider_name": provider_name,
@@ -461,9 +600,26 @@ def process_inference_job(
                                     "model_task": model_task,
                                     "proposal_geometry": geometry_kind,
                                     "evaluation_only": evaluation_only,
+                                    **_pose_prediction_provenance(
+                                        getattr(prediction, "keypoints", None),
+                                        getattr(prediction, "pose_schema", None),
+                                    ),
                                 },
                             )
                         )
+                if "runtime_selection_id" in request:
+                    for proposal in proposals:
+                        proposal.provenance_json = {
+                            **(proposal.provenance_json or {}),
+                            "runtime_selection_id": request["runtime_selection_id"],
+                            "runtime_selection_sha256": request["runtime_selection_sha256"],
+                        }
+                if adjustment_provenance is not None:
+                    for proposal in proposals:
+                        proposal.provenance_json = {
+                            **(proposal.provenance_json or {}),
+                            "model_input": adjustment_provenance,
+                        }
                 session.add_all(proposals)
                 job.progress_current = index
                 previous = dict(job.result_json or {})
@@ -486,6 +642,8 @@ def process_inference_job(
                         if item.geometry_kind in {"polygon_mask", "raster_mask"}
                     ),
                 }
+                if adjustment_provenance is not None:
+                    job.result_json["model_input"] = adjustment_provenance
                 if invalid_prediction_count:
                     job.result_json["invalid_prediction_count"] = invalid_prediction_count
                     job.result_json["invalid_prediction_errors"] = recorded_errors

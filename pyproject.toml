@@ -3,13 +3,14 @@ requires = ["setuptools>=75", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
+authors = [{ name = "Rafael Del Valle" }]
+maintainers = [{ name = "Rafael Del Valle" }]
 name = "reefvision"
-version = "1.0.3"
+version = "2.0.6"
 description = "Local-first scientific image annotation and computer vision platform"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-only"
-authors = [{ name = "Rafael Del Valle" }]
 dependencies = [
   "alembic>=1.14,<2",
   "anyio>=4,<4.15",
@@ -19,25 +20,31 @@ dependencies = [
   "imageio-ffmpeg==0.6.0",
   "openpyxl>=3.1,<4",
   "pydantic-settings>=2.7,<3",
-  "pillow>=11,<13",
+  "pillow>=13.0,<14",
   "python-multipart>=0.0.20,<1",
   "pyyaml>=6.0,<7",
   "sqlalchemy>=2.0,<3",
   "uvicorn[standard]>=0.34,<1",
+  "wasmtime==51.0.0",
 ]
 
 [project.optional-dependencies]
+environmental = ["copernicusmarine>=2.5,<3"]
 dev = [
+  "xarray>=2024.1,<2027",
   "build>=1.2,<2",
+  "jsonschema>=4.18,<5",
   "mypy>=1.14,<2",
   "networkx>=3.2,<4",
   "numpy>=1.26,<3",
   "ultralytics==8.3.228",
+  "onnx==1.23.2",
   "pyinstaller>=6.21,<7",
-  "pytest>=8.3,<9",
+  "pytest>=9.0.3,<10",
   "pytest-cov>=6,<7",
   "ruff>=0.9,<1",
   "scikit-image>=0.24,<1",
+  "setuptools>=77",
   "types-networkx>=3.2,<4",
   "types-openpyxl>=3.1,<4",
   "types-PyYAML>=6.0,<7",
@@ -45,7 +52,7 @@ dev = [
 advanced = [
   "numpy>=1.26,<3",
   "safetensors>=0.4,<1",
-  "transformers>=4.57,<6",
+  "transformers>=5.10.4,<6",
 ]
 interoperability = [
   "sleap-io==0.9.2",
@@ -66,6 +73,8 @@ markers = ["integration: optional external-resource validation"]
 filterwarnings = [
   "error::DeprecationWarning",
   "error::ResourceWarning",
+  # AnyIO's pytest plugin imports the legacy name with pytest 9.2.
+  "ignore:_pytest.python.CallSpec2 has been renamed to CallSpec:pytest.PytestRemovedIn10Warning:anyio.pytest_plugin",
   "ignore:The anyio\\.abc\\.BlockingPortal alias is deprecated, use anyio\\.from_thread\\.BlockingPortal instead\\.:DeprecationWarning",
 ]
 
@@ -125,6 +134,8 @@ disable_error_code = ["redundant-cast"]
 [[tool.mypy.overrides]]
 module = [
   "reefvision.services.scale_label_ocr",
+  "reefvision.ml.reefpose.benchmark",
+  "reefvision.ml.reefpose.training",
   "reefvision.services.advanced_provider_execution",
 ]
 disable_error_code = ["unused-ignore"]

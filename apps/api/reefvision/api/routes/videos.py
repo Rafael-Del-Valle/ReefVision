@@ -15,6 +15,7 @@ from reefvision.api.dependencies import get_db_session
 from reefvision.config import Settings
 from reefvision.db.models import Job, ModelRegistration
 from reefvision.domain.errors import NotFoundError, ValidationError
+from reefvision.ml.sleap_nn_provider import SLEAP_NN_ACTIONABLE_RETIREMENT, SLEAP_NN_PROVIDER_ID
 from reefvision.schemas.jobs import JobResponse
 from reefvision.schemas.pose_interoperability import (
     PoseInteroperabilityFormat,
@@ -104,6 +105,8 @@ def import_video(
     airdata_file: Annotated[UploadFile | None, File()] = None,
     airdata_time_offset_s: Annotated[float, Form()] = 0.0,
     airdata_time_offset_evidence: Annotated[str | None, Form()] = None,
+    telemetry_utc_offset_minutes: Annotated[int | None, Form()] = None,
+    telemetry_utc_offset_evidence: Annotated[str | None, Form()] = None,
 ) -> VideoAssetResponse:
     return asset_service(request, session).import_video(
         project_id,
@@ -116,6 +119,8 @@ def import_video(
         airdata_stream=airdata_file.file if airdata_file is not None else None,
         airdata_time_offset_s=airdata_time_offset_s,
         airdata_time_offset_evidence=airdata_time_offset_evidence,
+        telemetry_utc_offset_minutes=telemetry_utc_offset_minutes,
+        telemetry_utc_offset_evidence=telemetry_utc_offset_evidence,
     )
 
 
@@ -465,12 +470,14 @@ def export_pose_interoperability(
     exchange_format: Annotated[
         PoseInteroperabilityFormat,
         Query(alias="format"),
-    ] = "slp",
+    ] = "nwb",
+    include_unreviewed: bool = False,
 ) -> Response:
     settings: Settings = request.app.state.settings
     payload = PoseInteroperabilityService(session, settings).export(
         video_id,
         exchange_format,
+        include_unreviewed=include_unreviewed,
     )
     encoded_filename = quote(payload.filename, safe="")
     return Response(
@@ -813,6 +820,8 @@ def create_tracking_job(
     model = session.get(ModelRegistration, payload.model_id)
     if model is None or model.project_id != video.project_id:
         raise NotFoundError("Detector model not found in the video project")
+    if model.provider_name.strip().casefold() == SLEAP_NN_PROVIDER_ID:
+        raise ValidationError(SLEAP_NN_ACTIONABLE_RETIREMENT)
     if model.purpose not in {"detector", "segmenter"} or model.task not in {
         "detect",
         "segment",
@@ -936,6 +945,11 @@ def georeference_existing_video_tracks(
                 observation = service.georeference_detection(
                     video_id,
                     frame_index=frame,
+                    frame_time_s=(
+                        float(raw["timestamp_seconds"])
+                        if raw.get("timestamp_seconds") is not None
+                        else None
+                    ),
                     bbox=BoundingBoxPixels(
                         x_min=x,
                         y_min=y,

@@ -1,6 +1,6 @@
+import { mountBuiltApp } from "./mountBuiltApp";
+import { openProjectTool } from "./workspaceNavigation";
 import { expect, test } from "@playwright/test";
-import { readdir, readFile } from "node:fs/promises";
-import path from "node:path";
 
 const project = {
   id: "project-1",
@@ -73,54 +73,6 @@ const importedVideo = {
     evidence: alignmentEvidence,
   },
 };
-
-async function mountBuiltApp(page: Parameters<typeof test>[0]["page"]) {
-  const assetDirectory = path.resolve("dist/assets");
-  const assets = await readdir(assetDirectory);
-
-  const scriptName = assets.find(
-    (name) => name.startsWith("index-") && name.endsWith(".js"),
-  );
-  const styleName = assets.find((name) => name.endsWith(".css"));
-
-  if (!scriptName || !styleName) {
-    throw new Error("Vite build assets are missing");
-  }
-
-  const [script, style] = await Promise.all([
-    readFile(path.join(assetDirectory, scriptName), "utf8"),
-    readFile(path.join(assetDirectory, styleName), "utf8"),
-  ]);
-
-  await page.route("http://127.0.0.1:8000/", async (route) => {
-    await route.fulfill({
-      contentType: "text/html",
-      body: '<main id="root"></main>',
-    });
-  });
-
-  await page.goto("http://127.0.0.1:8000/");
-
-  const packageMetadata = JSON.parse(
-    await readFile(path.resolve("package.json"), "utf8"),
-  ) as { version: string };
-
-  await page.evaluate((version) => {
-    window.localStorage.setItem(
-      `reefvision.onboarding.dismissed.${version}`,
-      "true",
-    );
-  }, packageMetadata.version);
-
-  await page.addStyleTag({
-    content: style,
-  });
-
-  await page.addScriptTag({
-    content: script,
-    type: "module",
-  });
-}
 
 test("imports SRT and AirData and renders georeferencing readiness warnings", async ({
   page,
@@ -297,11 +249,7 @@ test("imports SRT and AirData and renders georeferencing readiness warnings", as
     })
     .click();
 
-  await page
-    .getByRole("tab", {
-      name: "Video",
-    })
-    .click();
+  await openProjectTool(page, "Analysis", "Video & tracking");
 
   await expect(
     page.getByRole("heading", {
@@ -816,11 +764,7 @@ test("renders geographic path, synchronizes frames, selects a track, and exposes
     })
     .click();
 
-  await page
-    .getByRole("tab", {
-      name: "Video",
-    })
-    .click();
+  await openProjectTool(page, "Analysis", "Video & tracking");
 
   const managedVideosSection = page
     .getByRole("heading", {

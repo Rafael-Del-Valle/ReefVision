@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from PIL import Image, ImageOps
 from sqlalchemy.orm import Session
@@ -13,6 +14,7 @@ from reefvision.domain.errors import NotFoundError, ValidationError
 from reefvision.ml.optional_transformers_runtime import (
     OPTIONAL_MODEL_SPECS,
     ensure_optional_model,
+    prepare_inference_model,
     resolve_torch_device,
 )
 from reefvision.repositories.images import ImageRepository
@@ -106,10 +108,10 @@ class ScaleLabelOcrService:
 
         device = resolve_torch_device("auto")
         processor = TrOCRProcessor.from_pretrained(model_path, local_files_only=True)
-        model = VisionEncoderDecoderModel.from_pretrained(model_path, local_files_only=True).to(  # type: ignore[no-untyped-call]
-            device
+        # The generated record has scores and sequences when both flags below are enabled.
+        model: Any = prepare_inference_model(
+            VisionEncoderDecoderModel.from_pretrained(model_path, local_files_only=True), device
         )
-        model.eval()
 
         with Image.open(image_path) as source:
             source.load()

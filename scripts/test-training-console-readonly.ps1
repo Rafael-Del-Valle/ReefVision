@@ -53,7 +53,11 @@ $script:logText = ('epoch=2', 'train/box_loss=0.25', 'train/cls_loss=0.30') -joi
 $script:logText += ([string][char]10) + ([string][char]0x001B) + ']0;spoofed log title' + ([string][char]0x0007) + 'train/dfl_loss=0.10'
 
 function Invoke-RestMethod {
-  param([string]$Uri, [string]$Method, [int]$TimeoutSec)
+  param([string]$Uri, [string]$Method, [int]$TimeoutSec, [hashtable]$Headers, [int]$MaximumRedirection = 5)
+  if (!$Headers -or $Headers['X-ReefVision-Session'] -cne ('a' * 64) -or $MaximumRedirection -ne 0) {
+    throw 'The status monitor requires the launch credential and must reject redirects.'
+  }
+  if ($env:REEFVISION_DESKTOP_SESSION) { throw 'The monitor retained its inherited credential.' }
   if ($Method -cne 'Get') {
     throw "Monitor attempted a non-read-only API method: $Method"
   }
@@ -84,8 +88,15 @@ function Start-Sleep {
 
 # The production script runs unchanged; only its loopback GET responses,
 # terminal display, and timer are mocked. It must exit on terminal status.
-Invoke-Expression $match.Groups['body'].Value
+$oldSession = $env:REEFVISION_DESKTOP_SESSION
+try {
+  $env:REEFVISION_DESKTOP_SESSION = 'a' * 64
+  Invoke-Expression $match.Groups['body'].Value
+} finally {
+  $env:REEFVISION_DESKTOP_SESSION = $oldSession
+}
 $output = $script:messages -join [char]10
+if ($output.Contains(('a' * 64))) { throw 'Monitor printed its credential.' }
 $expectedRequests = @(
   "Get $url",
   "Get $url/logs/tail",

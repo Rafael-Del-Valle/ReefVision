@@ -15,3 +15,6 @@
 *.dll binary
 *.pt binary
 *.pth binary
+
+# Preserve the bytes of this release, including upstream notices and their digests.
+* -text -export-subst

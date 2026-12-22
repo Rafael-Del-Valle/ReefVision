@@ -1,4 +1,5 @@
 import { getApiBaseUrl, getRuntimeContext } from "../runtime";
+import type { ImageAdjustmentPin } from "../features/annotation-editor/imageAdjustmentApi";
 
 export interface HealthResponse {
   status: string;
@@ -102,6 +103,7 @@ export interface LabelClassUsage {
   class_id: string;
   project_id: string;
   class_name: string;
+  reference_fingerprint?: string;
   is_active: boolean;
   archived_at: string | null;
   total_references: number;
@@ -199,7 +201,14 @@ export interface ClassOperationRecord {
   completed_at: string | null;
 }
 
+export interface ProjectStudyPreferences {
+  task: "detect" | "segment" | "pose";
+  intent: "train" | "improve" | "import";
+  dataset_id?: string | null;
+  model_id?: string | null;
+}
 export interface Project {
+  study_preferences?: ProjectStudyPreferences | null;
   id: string;
   name: string;
   slug: string;
@@ -231,6 +240,7 @@ export interface ProjectSummary {
 }
 
 export interface ProjectCreate {
+  study_preferences?: ProjectStudyPreferences | null;
   name: string;
   description?: string;
   georeference_height_offset_m?: number;
@@ -279,6 +289,7 @@ export interface ProjectImageListItem {
   thumbnail_path: string | null;
   width_px: number;
   height_px: number;
+  mpo_auxiliary_frame_count?: number | null;
   group_key: string | null;
   annotation_status: AnnotationStatus;
   annotation_revision: number;
@@ -331,6 +342,7 @@ export interface ClassVisibilityScopeState {
   hidden_class_ids: string[];
   updated_at: string | null;
   updated_by_identity: string | null;
+  record_id?: string | null;
 }
 
 export interface ClassVisibilityBundle {
@@ -344,6 +356,9 @@ export interface ClassVisibilityBundle {
 
 export interface ClassVisibilityUpdatePayload {
   hidden_class_ids: string[];
+  /** Explicit null creates only when absent; a timestamp updates that revision. */
+  expected_updated_at?: string | null;
+  expected_record_id?: string | null;
 }
 
 export interface AnnotationDraftPayload {
@@ -370,7 +385,7 @@ export interface AnnotationSaveResponse {
 export interface ModelRegistration {
   id: string;
   project_id: string;
-  purpose: "detector" | "assist" | "segmenter";
+  purpose: "detector" | "assist" | "segmenter" | "semantic_segmenter";
   display_name: string;
   source_filename: string;
   managed_path: string;
@@ -386,6 +401,52 @@ export interface ModelRegistration {
   notes: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface PoseEvaluationRun {
+  id: string;
+  project_id: string;
+  model_id: string;
+  evaluation_dataset_id: string;
+  schema_version: string;
+  status: string;
+  configuration_json: Record<string, unknown>;
+  metrics_json: Record<string, unknown>;
+  predictions_json: Array<Record<string, unknown>>;
+  provenance_json: Record<string, unknown>;
+  warnings_json: string[];
+  result_sha256: string;
+  inference_latency_ms: number;
+  images_per_second: number;
+  created_at: string;
+}
+
+export interface PoseEvaluationCreatePayload {
+  model_id: string;
+  evaluation_dataset_id: string;
+  device?: string;
+  pck_thresholds?: number[];
+  calibration_threshold?: number;
+  calibration_bins?: number;
+  confidence_thresholds?: number[];
+}
+
+export interface PoseEvaluationComparisonCreatePayload {
+  model_ids: string[];
+  evaluation_dataset_id: string;
+  device?: string;
+  pck_thresholds?: number[];
+  calibration_threshold?: number;
+  calibration_bins?: number;
+  confidence_thresholds?: number[];
+  oks_sigmas?: Record<string, number> | null;
+}
+
+export interface PoseEvaluationComparisonPage {
+  items: JobRecord[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export type ModelCatalogCategory =
@@ -583,6 +644,7 @@ export interface TrainingProvider {
 }
 
 export interface TrainingDatasetSummary {
+  training_long_edge_median_px?: number | null;
   dataset_version_id: string | null;
   dataset_manifest_sha256: string | null;
   split_manifest_sha256: string | null;
@@ -666,6 +728,7 @@ export interface TrainingRun {
   id: string;
   project_id: string;
   draft_id: string | null;
+  registered_model_id?: string | null;
   dataset_version_id: string | null;
   dataset_manifest_sha256: string;
   split_manifest_sha256: string;
@@ -927,6 +990,8 @@ export interface RuntimeProviderStatus {
   status: string;
   supports_cpu: boolean;
   supports_cuda: boolean;
+  cuda_available: boolean | null;
+  cuda_device_name: string | null;
   notes: string[];
 }
 
@@ -1113,7 +1178,46 @@ export type QualityControlRuleCategory =
   | "image_integrity"
   | "predictions"
   | "statistics"
-  | "dataset_versions";
+  | "dataset_versions"
+  | "acquisition";
+
+export interface AcquisitionQualityThresholds {
+  min_width_px: number;
+  min_height_px: number;
+  min_sharpness: number;
+  dark_luma_max: number;
+  bright_luma_min: number;
+  max_clipped_fraction: number;
+  require_capture_time: boolean;
+  require_camera_metadata: boolean;
+  require_calibration: boolean;
+}
+
+export interface AcquisitionQualityReport {
+  method: string;
+  review_status: "review_required";
+  evaluated_image_count: number;
+  unavailable_image_count: number;
+  finding_counts: Record<string, number>;
+  thresholds: AcquisitionQualityThresholds;
+  evidence_sha256: string;
+  images: {
+    filename: string;
+    source_sha256: string;
+    width_px: number;
+    height_px: number;
+    capture_time_utc: string | null;
+    camera_metadata: Record<string, string>;
+    calibration_sha256: string | null;
+    measurements: {
+      status: string;
+      dark_fraction: number | null;
+      bright_fraction: number | null;
+      sharpness: number | null;
+      opaque_sample_count: number;
+    };
+  }[];
+}
 
 export interface QualityControlThresholdConfig {
   small_box_min_width_px: number;
@@ -1127,6 +1231,7 @@ export interface QualityControlThresholdConfig {
   suspicious_bulk_acceptance_min_count: number;
   suspicious_bulk_acceptance_window_minutes: number;
   overlap_spatial_cell_px: number;
+  acquisition?: AcquisitionQualityThresholds;
 }
 
 export interface QualityControlRunRecord {
@@ -1141,7 +1246,14 @@ export interface QualityControlRunRecord {
   thresholds_json: Record<string, unknown>;
   configuration_json: Record<string, unknown>;
   input_checksums_json: Record<string, unknown>;
-  summary_json: Record<string, unknown>;
+  summary_json: Record<string, unknown> & {
+    acquisition?: AcquisitionQualityReport;
+    cross_split_similar_images?: {
+      checked_images: number;
+      flagged_pairs: number;
+    };
+  };
+  acquisition_stale_reasons?: string[];
   issue_count: number;
   created_by: string;
   created_at: string;
@@ -1291,6 +1403,55 @@ export interface ReviewQueueItemPage {
   pages: number;
 }
 
+export type ReviewQueueBulkAction = "start" | "skip" | "return" | "complete";
+
+export interface ReviewQueueBulkResponse {
+  queue_id: string;
+  action: ReviewQueueBulkAction;
+  changed_count: number;
+  items: ReviewQueueItem[];
+  requires_researcher_review: boolean;
+}
+
+export type ReviewQueueEventType =
+  | "comment"
+  | "assign"
+  | "unassign"
+  | "triage_start"
+  | "triage_skip"
+  | "triage_return"
+  | "triage_complete";
+
+export interface ReviewQueueEvent {
+  id: string;
+  review_queue_id: string;
+  review_queue_item_id: string;
+  project_id: string;
+  client_request_id: string;
+  event_type: ReviewQueueEventType;
+  actor: string;
+  comment: string | null;
+  assignee: string | null;
+  created_at: string;
+}
+
+export interface ReviewQueueEventsPage {
+  items: ReviewQueueEvent[];
+  total: number;
+  page: number;
+  page_size: number;
+  current_assignee: string | null;
+  requires_researcher_review: boolean;
+}
+
+export interface ReviewQueueEventCreate {
+  client_request_id: string;
+  event_type: "comment" | "assign" | "unassign";
+  actor: string;
+  comment?: string;
+  assignee?: string;
+}
+
 export type DatasetSplit = "train" | "validation" | "test" | "unassigned";
 export type DatasetSplitMethod = "none" | "manual" | "random" | "group_random";
 
@@ -1306,6 +1467,7 @@ export interface DatasetVersionPreviewImage {
   annotation_status: AnnotationStatus;
   group_key: string | null;
   annotation_count: number;
+  mask_annotation_count?: number;
   proposed_split: DatasetSplit;
 }
 
@@ -1313,6 +1475,7 @@ export interface DatasetVersionSplitSummary {
   split: DatasetSplit;
   image_count: number;
   annotation_count: number;
+  mask_annotation_count?: number;
 }
 
 export interface DatasetVersionPreviewClassCount {
@@ -1320,6 +1483,7 @@ export interface DatasetVersionPreviewClassCount {
   class_index: number;
   class_name: string;
   count: number;
+  mask_count?: number;
 }
 
 export interface DatasetVersionPreview {
@@ -1327,6 +1491,7 @@ export interface DatasetVersionPreview {
   resolved_split_method: DatasetSplitMethod;
   eligible_image_count: number;
   eligible_annotation_count: number;
+  eligible_mask_annotation_count?: number;
   missing_group_key_count: number;
   warnings: string[];
   split_summary: DatasetVersionSplitSummary[];
@@ -1355,6 +1520,7 @@ export interface DatasetVersionRecord {
   manifest_sha256: string;
   image_count: number;
   annotation_count: number;
+  mask_annotation_count?: number;
   created_by: string;
   reefvision_version: string;
   schema_version: string;
@@ -1522,24 +1688,31 @@ export interface ImageFilters {
 
 export class ApiRequestError extends Error {
   details: Record<string, unknown> | null;
+  code: string | null;
 
-  constructor(message: string, details: Record<string, unknown> | null = null) {
+  constructor(
+    message: string,
+    details: Record<string, unknown> | null = null,
+    code: string | null = null,
+  ) {
     super(message);
     this.name = "ApiRequestError";
     this.details = details;
+    this.code = code;
   }
 }
 
-async function request<T>(
+export async function request<T>(
   path: string,
   init?: RequestInit,
   timeoutMs = 30_000,
 ): Promise<T> {
+  init?.signal?.throwIfAborted();
   const headers = new Headers(init?.headers);
   if (init?.body && !(init.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
-  let response: Response;
+  let response: Response | undefined;
   const controller = new AbortController();
   let timedOut = false;
   const timeout = window.setTimeout(() => {
@@ -1554,12 +1727,16 @@ async function request<T>(
       headers,
       signal: controller.signal,
     });
-  } catch {
+    return await readApiResponse<T>(response);
+  } catch (error) {
     if (timedOut) {
+      const seconds = Math.round(timeoutMs / 1000);
       throw new ApiRequestError(
-        `ReefVision did not respond within ${Math.round(timeoutMs / 1000)} seconds.`,
+        `ReefVision did not respond within ${seconds} ${seconds === 1 ? "second" : "seconds"}.`,
       );
     }
+    init?.signal?.throwIfAborted();
+    if (response) throw error;
     const runtime = getRuntimeContext();
     const message = runtime.desktopMode
       ? "ReefVision could not reach its local desktop API. Retry the request or restart ReefVision."
@@ -1569,13 +1746,19 @@ async function request<T>(
     window.clearTimeout(timeout);
     init?.signal?.removeEventListener("abort", abortFromCaller);
   }
+}
+
+async function readApiResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     let message = `Request failed with HTTP ${response.status}`;
     let details: Record<string, unknown> | null = null;
+    let code: string | null = null;
     try {
       const payload = (await response.json()) as {
+        code?: unknown;
         detail?: string | Record<string, unknown>;
       };
+      if (typeof payload.code === "string") code = payload.code;
       if (typeof payload.detail === "string") message = payload.detail;
       if (payload.detail && typeof payload.detail === "object") {
         details = payload.detail;
@@ -1586,7 +1769,7 @@ async function request<T>(
     } catch {
       // Keep the HTTP fallback when the response is not JSON.
     }
-    throw new ApiRequestError(message, details);
+    throw new ApiRequestError(message, details, code);
   }
   if (response.status === 204) {
     return undefined as T;
@@ -1611,7 +1794,11 @@ export function predictionMaskUrl(proposalId: string): string {
 }
 
 export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
-  return request<HealthResponse>("/health", { signal });
+  return request<HealthResponse>(
+    "/health",
+    { signal, cache: "no-store" },
+    5_000,
+  );
 }
 
 export async function getSystemVersion(
@@ -1807,7 +1994,19 @@ export async function deleteLabelClass(classId: string): Promise<void> {
 
 export async function mergeLabelClass(
   classId: string,
-  payload: { target_class_id: string },
+  payload: {
+    target_class_id: string;
+    expected_usage_counts?: Record<string, number>;
+    expected_usage_fingerprint?: string;
+    expected_source_identity?: Pick<
+      LabelClass,
+      "name" | "class_index" | "scientific_name" | "state_name"
+    >;
+    expected_target_identity?: Pick<
+      LabelClass,
+      "name" | "class_index" | "scientific_name" | "state_name"
+    >;
+  },
 ): Promise<LabelClassMergeResponse> {
   return request<LabelClassMergeResponse>(`/classes/${classId}/merge`, {
     method: "POST",
@@ -1977,9 +2176,16 @@ export async function saveClassVisibilityPreference(
 export async function deleteClassVisibilityPreference(
   projectId: string,
   layerType: ClassVisibilityLayerType,
+  expectedUpdatedAt?: string,
+  expectedRecordId?: string | null,
 ): Promise<void> {
+  const params = new URLSearchParams();
+  if (expectedUpdatedAt) params.set("expected_updated_at", expectedUpdatedAt);
+  if (expectedRecordId) params.set("expected_record_id", expectedRecordId);
+  const query = params.toString();
+  const revision = query ? `?${query}` : "";
   return request<void>(
-    `/projects/${projectId}/class-visibility/preferences/${layerType}`,
+    `/projects/${projectId}/class-visibility/preferences/${layerType}${revision}`,
     {
       method: "DELETE",
     },
@@ -2003,9 +2209,16 @@ export async function saveProjectClassVisibilityDefault(
 export async function deleteProjectClassVisibilityDefault(
   projectId: string,
   layerType: ClassVisibilityLayerType,
+  expectedUpdatedAt?: string,
+  expectedRecordId?: string | null,
 ): Promise<void> {
+  const params = new URLSearchParams();
+  if (expectedUpdatedAt) params.set("expected_updated_at", expectedUpdatedAt);
+  if (expectedRecordId) params.set("expected_record_id", expectedRecordId);
+  const query = params.toString();
+  const revision = query ? `?${query}` : "";
   return request<void>(
-    `/projects/${projectId}/class-visibility/defaults/${layerType}`,
+    `/projects/${projectId}/class-visibility/defaults/${layerType}${revision}`,
     {
       method: "DELETE",
     },
@@ -2115,7 +2328,7 @@ export function datasetExportManifestUrl(exportId: string): string {
 
 export async function getModels(
   projectId: string,
-  purpose?: "detector" | "assist",
+  purpose?: ModelRegistration["purpose"],
   signal?: AbortSignal,
 ): Promise<ModelRegistration[]> {
   const search = new URLSearchParams();
@@ -2127,6 +2340,60 @@ export async function getModels(
       signal,
     },
   );
+}
+
+export function getPoseEvaluations(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<PoseEvaluationRun[]> {
+  return request<PoseEvaluationRun[]>(
+    `/projects/${encodeURIComponent(projectId)}/pose-evaluations`,
+    { signal },
+  );
+}
+
+export function createPoseEvaluation(
+  projectId: string,
+  payload: PoseEvaluationCreatePayload,
+): Promise<PoseEvaluationRun> {
+  return request<PoseEvaluationRun>(
+    `/projects/${encodeURIComponent(projectId)}/pose-evaluations`,
+    { method: "POST", body: JSON.stringify(payload) },
+  );
+}
+
+export function poseEvaluationExportUrl(
+  runId: string,
+  format: "json" | "csv",
+): string {
+  return `${getApiBaseUrl()}/pose-evaluations/${encodeURIComponent(runId)}/export?format=${format}`;
+}
+
+export function getPoseEvaluationComparisons(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<PoseEvaluationComparisonPage> {
+  return request<PoseEvaluationComparisonPage>(
+    `/projects/${encodeURIComponent(projectId)}/pose-evaluation-comparisons?limit=50&offset=0`,
+    { signal },
+  );
+}
+
+export function createPoseEvaluationComparison(
+  projectId: string,
+  payload: PoseEvaluationComparisonCreatePayload,
+): Promise<JobRecord> {
+  return request<JobRecord>(
+    `/projects/${encodeURIComponent(projectId)}/pose-evaluation-comparisons`,
+    { method: "POST", body: JSON.stringify(payload) },
+  );
+}
+
+export function poseEvaluationComparisonExportUrl(
+  jobId: string,
+  format: "json" | "csv",
+): string {
+  return `${getApiBaseUrl()}/pose-evaluation-comparisons/${encodeURIComponent(jobId)}/export?format=${format}`;
 }
 
 export async function getProjectModelCatalog(
@@ -2479,35 +2746,13 @@ export async function validateUltralyticsTrainingConfiguration(payload: {
   );
 }
 
-export interface ProviderModelRegistration {
-  id: string;
-  provider_id: string;
-  task: string;
-  original_filename: string;
-  sha256: string;
-  registered_at: string;
-  project_id: string;
-}
-
-export async function registerProviderModel(
-  projectId: string,
-  providerId: string,
-  file: File,
-): Promise<ProviderModelRegistration> {
-  const formData = new FormData();
-  formData.append("file", file, file.name);
-  return request<ProviderModelRegistration>(
-    `/projects/${encodeURIComponent(projectId)}/provider-models/${encodeURIComponent(providerId)}/register`,
-    { method: "POST", body: formData },
-  );
-}
-
 export async function registerModel(
   projectId: string,
   payload: {
     file: File;
-    purpose: "detector" | "assist";
+    purpose: ModelRegistration["purpose"];
     providerName?: string;
+    trustCheckpoint?: boolean;
     displayName?: string;
     notes?: string;
   },
@@ -2515,6 +2760,7 @@ export async function registerModel(
   const formData = new FormData();
   formData.append("file", payload.file, payload.file.name);
   formData.append("purpose", payload.purpose);
+  if (payload.trustCheckpoint) formData.append("trust_checkpoint", "true");
   if (payload.providerName) {
     formData.append("provider_name", payload.providerName);
   }
@@ -2534,11 +2780,51 @@ export async function registerModelFromRun(
     notes?: string;
   },
 ): Promise<ModelRegistration> {
+  const path = `/projects/${projectId}/models/register-from-run`;
+  const register = (approvedCheckpointSha256?: string) =>
+    request<ModelRegistration>(path, {
+      method: "POST",
+      body: JSON.stringify({
+        ...payload,
+        approved_checkpoint_sha256: approvedCheckpointSha256,
+      }),
+    });
+  try {
+    return await register();
+  } catch (error) {
+    if (
+      !(error instanceof ApiRequestError) ||
+      error.code !== "checkpoint_approval_required"
+    )
+      throw error;
+    const digest = error.details?.sha256;
+    const filename = error.details?.filename;
+    if (
+      typeof digest !== "string" ||
+      !/^[0-9a-f]{64}$/.test(digest) ||
+      typeof filename !== "string"
+    )
+      throw error;
+    if (
+      !window.confirm(
+        `Trust the source of ${filename} and load this checkpoint? A legacy PyTorch checkpoint can execute code during inspection.\n\nSHA-256: ${digest}`,
+      )
+    )
+      throw error;
+    return register(digest);
+  }
+}
+
+export async function approveModelCheckpoint(
+  projectId: string,
+  modelId: string,
+  sha256: string,
+): Promise<ModelRegistration> {
   return request<ModelRegistration>(
-    `/projects/${projectId}/models/register-from-run`,
+    `/projects/${encodeURIComponent(projectId)}/models/${encodeURIComponent(modelId)}/approve-checkpoint`,
     {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ sha256 }),
     },
   );
 }
@@ -2547,11 +2833,23 @@ export async function deleteModel(modelId: string): Promise<void> {
   await request<void>(`/models/${modelId}`, { method: "DELETE" });
 }
 
+export interface DetectionTiling {
+  width: number;
+  height: number;
+  overlap_x: number;
+  overlap_y: number;
+  batch_size: number;
+  input_size: number | null;
+  merge_iou: number;
+}
+
 export async function createInferenceJob(
   projectId: string,
   payload: {
     model_id: string;
     image_ids: string[];
+    image_adjustment?: ImageAdjustmentPin;
+    tiling?: DetectionTiling;
     confidence_threshold?: number;
     iou_threshold?: number;
     device: string;
@@ -2813,37 +3111,85 @@ export async function getReviewQueueItems(
   );
 }
 
+export async function bulkTriageReviewQueueItems(
+  queueId: string,
+  payload: {
+    item_ids: string[];
+    action: ReviewQueueBulkAction;
+    reason?: string;
+    actor?: string;
+    review_confirmed?: boolean;
+    client_request_id?: string;
+  },
+): Promise<ReviewQueueBulkResponse> {
+  return request<ReviewQueueBulkResponse>(
+    `/review-queues/${queueId}/items/bulk`,
+    { method: "POST", body: JSON.stringify(payload) },
+  );
+}
+
+export async function getReviewQueueEvents(
+  queueId: string,
+  itemId: string,
+  page = 1,
+  signal?: AbortSignal,
+): Promise<ReviewQueueEventsPage> {
+  return request<ReviewQueueEventsPage>(
+    `/review-queues/${queueId}/items/${itemId}/events?page=${page}`,
+    { signal },
+  );
+}
+
+export async function addReviewQueueEvent(
+  queueId: string,
+  itemId: string,
+  payload: ReviewQueueEventCreate,
+): Promise<ReviewQueueEvent> {
+  return request<ReviewQueueEvent>(
+    `/review-queues/${queueId}/items/${itemId}/events`,
+    { method: "POST", body: JSON.stringify(payload) },
+  );
+}
+
 export async function startReviewQueueItem(
   itemId: string,
+  actor?: string,
 ): Promise<ReviewQueueItem> {
   return request<ReviewQueueItem>(`/review-queue-items/${itemId}/start`, {
     method: "POST",
+    ...(actor ? { body: JSON.stringify({ actor }) } : {}),
   });
 }
 
 export async function completeReviewQueueItem(
   itemId: string,
+  actor: string,
+  reviewConfirmed: true,
 ): Promise<ReviewQueueItem> {
   return request<ReviewQueueItem>(`/review-queue-items/${itemId}/complete`, {
     method: "POST",
+    body: JSON.stringify({ actor, review_confirmed: reviewConfirmed }),
   });
 }
 
 export async function skipReviewQueueItem(
   itemId: string,
   reason: string,
+  actor?: string,
 ): Promise<ReviewQueueItem> {
   return request<ReviewQueueItem>(`/review-queue-items/${itemId}/skip`, {
     method: "POST",
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify({ reason, ...(actor ? { actor } : {}) }),
   });
 }
 
 export async function returnReviewQueueItem(
   itemId: string,
+  actor?: string,
 ): Promise<ReviewQueueItem> {
   return request<ReviewQueueItem>(`/review-queue-items/${itemId}/return`, {
     method: "POST",
+    ...(actor ? { body: JSON.stringify({ actor }) } : {}),
   });
 }
 

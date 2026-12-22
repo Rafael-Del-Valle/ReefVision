@@ -76,6 +76,8 @@ class EnhancedAnnotationImportService(AnnotationImportService):
                 position += 1
                 if chunk < 0 or chunk > 0x3F:
                     raise ValidationError("Semantic mask RLE counts contain invalid data")
+                if shift >= 13:
+                    raise ValidationError("Semantic mask run exceeds 64-bit raster limits")
                 value |= (chunk & 0x1F) << (5 * shift)
                 more = bool(chunk & 0x20)
                 last_chunk = chunk
@@ -90,7 +92,7 @@ class EnhancedAnnotationImportService(AnnotationImportService):
         return counts
 
     @classmethod
-    def _decode_rle_image(cls, rle_value: object) -> Image.Image:
+    def _decode_rle_image(cls, rle_value: object, *, expected_size: tuple[int, int]) -> Image.Image:
         if not isinstance(rle_value, dict):
             raise ValidationError("Semantic mask RLE entry is malformed")
         raw_size = rle_value.get("size")
@@ -104,6 +106,8 @@ class EnhancedAnnotationImportService(AnnotationImportService):
         if height <= 0 or width <= 0:
             raise ValidationError("Semantic mask RLE dimensions must be positive")
 
+        if (width, height) != expected_size:
+            raise ValidationError("Semantic mask RLE dimensions do not match the target")
         counts = cls._decode_coco_counts(rle_value.get("counts"))
         total = height * width
         flat_fortran = bytearray(total)
@@ -160,9 +164,9 @@ class EnhancedAnnotationImportService(AnnotationImportService):
             if real_class_id == 0:
                 continue
 
-            decoded = cls._decode_rle_image(item.get("rle"))
             bbox = item.get("bbox")
             if bbox is None:
+                decoded = cls._decode_rle_image(item.get("rle"), expected_size=(width, height))
                 if decoded.size != (width, height):
                     raise ValidationError("Legacy semantic RLE dimensions do not match the image")
                 full_mask = decoded
@@ -176,6 +180,7 @@ class EnhancedAnnotationImportService(AnnotationImportService):
                 if not (0 <= x_min <= x_max < width and 0 <= y_min <= y_max < height):
                     raise ValidationError("Semantic mask crop bounding box falls outside the image")
                 expected_crop_size = (x_max - x_min + 1, y_max - y_min + 1)
+                decoded = cls._decode_rle_image(item.get("rle"), expected_size=expected_crop_size)
                 if decoded.size != expected_crop_size:
                     raise ValidationError("Semantic mask crop RLE does not match its bounding box")
                 full_mask = Image.new("L", (width, height), 0)
@@ -402,13 +407,19 @@ class EnhancedAnnotationImportService(AnnotationImportService):
         return metadata
 
     @classmethod
-    def _decode_external_coco_rle(cls, segmentation: object) -> Image.Image:
+    def _decode_external_coco_rle(
+        cls, segmentation: object, *, expected_size: tuple[int, int]
+    ) -> Image.Image:
         if not isinstance(segmentation, dict):
             raise ValidationError("COCO RLE mask must be an object")
         size = segmentation.get("size")
         if not isinstance(size, list) or len(size) != 2:
             raise ValidationError("COCO RLE requires [height,width]")
+        if any(type(d) is not int for d in size):
+            raise ValidationError("COCO RLE size must contain two integers")
         height, width = int(size[0]), int(size[1])
+        if (width, height) != expected_size:
+            raise ValidationError("COCO RLE dimensions do not match the image")
         if height <= 0 or width <= 0:
             raise ValidationError("COCO RLE dimensions must be positive")
         counts = segmentation.get("counts")
@@ -419,7 +430,8 @@ class EnhancedAnnotationImportService(AnnotationImportService):
                 {
                     "size": [height, width],
                     "counts": base64.b64encode(counts.encode("ascii")).decode("ascii"),
-                }
+                },
+                expected_size=expected_size,
             )
         if isinstance(counts, list):
             raster = bytearray(height * width)
@@ -475,6 +487,8 @@ class EnhancedAnnotationImportService(AnnotationImportService):
         import_warnings: list[AnnotationImportIssue] = []
         external_class_names: set[str] = set(names_by_index.values())
         base_uploads: list[tuple[str | None, BinaryIO]] = []
+        source_formats: set[str] = set()
+        raster_only_files = 0
 
         for filename, data in buffered:
             if filename.casefold().endswith((".txt",)):
@@ -502,6 +516,7 @@ class EnhancedAnnotationImportService(AnnotationImportService):
                     for warning in warnings
                 )
                 if converted:
+                    source_formats.add("yolo")
                     base_uploads.append(
                         (
                             filename + ".json",
@@ -528,6 +543,10 @@ class EnhancedAnnotationImportService(AnnotationImportService):
                         )
                     )
                     continue
+                if converted or rle_masks:
+                    source_formats.add("coco")
+                if rle_masks and not converted:
+                    raster_only_files += 1
                 class_mapping.update(mapping)
                 external_class_names.update(mapping)
                 coco_rle_annotations.extend(
@@ -558,6 +577,7 @@ class EnhancedAnnotationImportService(AnnotationImportService):
                 base_uploads.append((filename, BytesIO(data)))
                 continue
             if payload is not None and self._looks_like_annotations(payload):
+                source_formats.add("coralnet_toolbox")
                 filtered: dict[str, list[Any]] = {}
                 for image_reference, entries in payload.items():
                     vector_entries: list[Any] = []
@@ -579,6 +599,15 @@ class EnhancedAnnotationImportService(AnnotationImportService):
         # A synthetic mapping file would double-count class mappings supplied
         # by a user and is not needed to preserve COCO/YOLO label identities.
         report = super().import_streams(project_id, base_uploads)
+        # One count per original file, including COCO rasters handled outside the
+        # vector importer. A mixed vector/raster file is already counted there.
+        if source_formats:
+            report = report.model_copy(
+                update={
+                    "format": next(iter(source_formats)) if len(source_formats) == 1 else "mixed",
+                    "annotation_files": report.annotation_files + raster_only_files,
+                }
+            )
 
         # Transfer class catalogs even when some classes have zero annotations.
         # The SQLAlchemy Project.label_classes relationship can remain cached
@@ -748,7 +777,9 @@ class EnhancedAnnotationImportService(AnnotationImportService):
                 )
                 if label_class is None:
                     raise ValidationError("COCO category could not be resolved")
-                raster = self._decode_external_coco_rle(raw.get("segmentation"))
+                raster = self._decode_external_coco_rle(
+                    raw.get("segmentation"), expected_size=(image.width_px, image.height_px)
+                )
                 annotation = {
                     "id": f"coco:{source_file}:{raw.get('id')}",
                     "label_id": f"coco:{source_file}:{raw.get('category_id')}",

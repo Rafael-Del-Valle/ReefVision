@@ -1,8 +1,9 @@
 import { getApiBaseUrl } from "../../runtime";
+import type { ReefPoseSourceGrouping } from "./temporalReefPoseApi";
 
 export type PoseActiveLearningSelectionUnit = "frame" | "clip";
 export type PoseTrainingExportFormat =
-  "slp" | "nwb" | "coco" | "dlc_csv" | "ultralytics_pose";
+  "nwb" | "coco" | "dlc_csv" | "ultralytics_pose";
 export type PoseActiveLearningSelectionMode =
   "uncertainty" | "uncertainty_diverse";
 
@@ -88,6 +89,7 @@ interface PoseActiveLearningCreatePayload {
   name: string;
   video_id: string;
   track_ids?: string[];
+  grouping?: ReefPoseSourceGrouping;
   model_ids?: string[];
   selection_unit: PoseActiveLearningSelectionUnit;
   requested_size: number;
@@ -225,5 +227,80 @@ export function getPoseTrainingDatasets(
   return request(
     `/projects/${encodeURIComponent(projectId)}/pose-training-datasets`,
     { signal },
+  );
+}
+
+export interface GuidedPoseState {
+  round_id: string;
+  training_job_id: string | null;
+  training_status: string | null;
+  training_run_id: string | null;
+  validation_dataset_id: string | null;
+  evaluation_dataset_id: string | null;
+  candidate_model_id: string | null;
+  comparison_job_id: string | null;
+  comparison_status: string | null;
+  active_model_id: string | null;
+  promotion_gate: {
+    eligible: boolean;
+    blockers: string[];
+    policy: string;
+  } | null;
+  decisions: Array<{
+    id: string;
+    action: string;
+    reason: string;
+    reviewed_by: string;
+  }>;
+  report: {
+    report_sha256: string;
+    warnings: string[];
+    exclusions: unknown[];
+    models: Array<{
+      model_id: string;
+      display_name: string;
+      checkpoint_sha256: string;
+      metrics: {
+        matched_visible_count: number;
+        visible_reference_count: number;
+        mean_euclidean_error: number | null;
+        nme: number | null;
+        pck: Record<string, number>;
+      };
+    }>;
+  } | null;
+}
+
+export function getGuidedPoseRound(
+  roundId: string,
+  signal?: AbortSignal,
+): Promise<GuidedPoseState> {
+  return request(
+    `/pose-active-learning-rounds/${encodeURIComponent(roundId)}/guided`,
+    { signal },
+  );
+}
+
+export function advanceGuidedPoseRound(
+  roundId: string,
+  step: "training" | "comparison" | "decision",
+  payload?: object,
+): Promise<GuidedPoseState> {
+  return request(
+    `/pose-active-learning-rounds/${encodeURIComponent(roundId)}/guided/${step}`,
+    {
+      method: "POST",
+      ...(payload ? { body: JSON.stringify(payload) } : {}),
+    },
+  );
+}
+
+export function openGalleryPoseStill(
+  projectId: string,
+  imageId: string,
+): Promise<{ id: string }> {
+  return request(
+    `/projects/${encodeURIComponent(projectId)}/images/${encodeURIComponent(imageId)}/pose-source`,
+    { method: "POST" },
   );
 }

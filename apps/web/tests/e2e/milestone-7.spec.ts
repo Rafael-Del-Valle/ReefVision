@@ -1,6 +1,6 @@
+import { mountBuiltApp } from "./mountBuiltApp";
+import { openProjectTool } from "./workspaceNavigation";
 import { expect, test } from "@playwright/test";
-import { readFile, readdir } from "node:fs/promises";
-import path from "node:path";
 
 const pngBytes = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WHdCkUAAAAASUVORK5CYII=",
@@ -55,40 +55,6 @@ const baseImage = {
   created_at: "2026-07-08T00:00:00Z",
   updated_at: "2026-07-08T00:00:00Z",
 };
-
-async function mountBuiltApp(page: Parameters<typeof test>[0]["page"]) {
-  const assetDirectory = path.resolve("dist/assets");
-  const assets = await readdir(assetDirectory);
-  const scriptName = assets.find(
-    (name) => name.startsWith("index-") && name.endsWith(".js"),
-  );
-  const styleName = assets.find((name) => name.endsWith(".css"));
-  if (!scriptName || !styleName) {
-    throw new Error("Vite build assets are missing");
-  }
-  const [script, style] = await Promise.all([
-    readFile(path.join(assetDirectory, scriptName), "utf8"),
-    readFile(path.join(assetDirectory, styleName), "utf8"),
-  ]);
-  await page.route("http://127.0.0.1:8000/", async (route) => {
-    await route.fulfill({
-      contentType: "text/html",
-      body: '<main id="root"></main>',
-    });
-  });
-  await page.goto("http://127.0.0.1:8000/");
-  const packageMetadata = JSON.parse(
-    await readFile(path.resolve("package.json"), "utf8"),
-  ) as { version: string };
-  await page.evaluate((version) => {
-    window.localStorage.setItem(
-      `reefvision.onboarding.dismissed.${version}`,
-      "true",
-    );
-  }, packageMetadata.version);
-  await page.addStyleTag({ content: style });
-  await page.addScriptTag({ content: script, type: "module" });
-}
 
 function annotationSession() {
   return {
@@ -325,8 +291,7 @@ test("quality-control workflow opens the flagged image and returns to the QC das
 
   await mountBuiltApp(page);
   await page.getByRole("button", { name: /CPT Coral Study/ }).click();
-  await page.getByRole("tab", { name: "Review" }).click();
-  await page.getByRole("tab", { name: "Quality control" }).click();
+  await openProjectTool(page, "Annotation", "Quality control");
   await page.getByRole("button", { name: "Run quality control" }).click();
 
   await expect(
@@ -615,8 +580,7 @@ test("review-queue workflow preserves score context and item state transitions",
 
   await mountBuiltApp(page);
   await page.getByRole("button", { name: /CPT Coral Study/ }).click();
-  await page.getByRole("tab", { name: "Review" }).click();
-  await page.getByRole("tab", { name: "Review queue" }).click();
+  await openProjectTool(page, "Annotation", "Review queue");
   await page.getByRole("button", { name: "Generate queue" }).click();
 
   const reviewQueueList = page.locator(".dashboard-list");
@@ -632,7 +596,22 @@ test("review-queue workflow preserves score context and item state transitions",
       exact: true,
     }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Start review" }).click();
+  const start = page.getByRole("button", { name: "Start review", exact: true });
+  await expect(start).toBeDisabled();
+  const reviewer = "Fixture queue reviewer";
+  await page.getByLabel("Single-item reviewer label").fill(`  ${reviewer}  `);
+  await expect(start).toBeEnabled();
+  const starting = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname.endsWith(
+        "/review-queue-items/queue-item-1/start",
+      ),
+  );
+  await start.click();
+  const started = await starting;
+  expect(started.ok()).toBe(true);
+  expect(started.request().postDataJSON()).toEqual({ actor: reviewer });
   await expect(page.getByText("in_progress")).toBeVisible();
 
   await page.getByRole("button", { name: "Open image" }).click();

@@ -73,9 +73,22 @@ describe("InteroperabilityWorkspace", () => {
       application_version: "1.0.0",
       manifest_sha256: "a".repeat(64),
       project_name: "Portable reef",
-      section_counts: { images: 3, workflow_graphs: 2 },
+      section_counts: {
+        images: 3,
+        workflow_graphs: 2,
+        coral_growth_records: 1,
+      },
       included_media_count: 3,
       included_generated_artifact_count: 4,
+      unavailable_assets: [
+        {
+          kind: "model",
+          record_id: "checkpoint",
+          imported_record_id: null,
+          name: "reefpose.pt",
+          sha256: "c".repeat(64),
+        },
+      ],
       warnings: [],
       errors: [],
     });
@@ -130,14 +143,13 @@ describe("InteroperabilityWorkspace", () => {
   });
 
   it("inspects a package and imports original plus generated files as a new project", async () => {
-    const { container } = renderWorkspace();
+    renderWorkspace();
     const file = new File(["exchange"], "reef.reefvision.zip", {
       type: "application/zip",
     });
-    const fileInput =
-      container.querySelector<HTMLInputElement>('input[type="file"]');
-    expect(fileInput).not.toBeNull();
-    fireEvent.change(fileInput!, { target: { files: [file] } });
+    fireEvent.change(screen.getByLabelText("Project exchange ZIP"), {
+      target: { files: [file] },
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Inspect safely" }));
     expect(
@@ -145,6 +157,10 @@ describe("InteroperabilityWorkspace", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Yes")).toBeInTheDocument();
     expect(screen.getByText("Generated artifacts: 4")).toBeInTheDocument();
+    expect(screen.getByText("Record inventory")).toBeInTheDocument();
+    expect(screen.getByText("coral growth records · 1")).toBeInTheDocument();
+    expect(screen.getByText("Unavailable assets · 1")).toBeInTheDocument();
+    expect(screen.getByText("reefpose.pt (model) ·")).toBeInTheDocument();
 
     fireEvent.change(
       screen.getByLabelText("Imported project name (optional)"),

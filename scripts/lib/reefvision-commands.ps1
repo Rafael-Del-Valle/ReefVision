@@ -1,6 +1,6 @@
 Set-StrictMode -Version Latest
 
-$script:ReefVisionCommandVersion = "1.0.3"
+$script:ReefVisionCommandVersion = "2.0.6"
 $script:ReefVisionManagedWrapperMarker = "ReefVision managed command wrapper"
 
 function Write-ReefVisionCommandStep {

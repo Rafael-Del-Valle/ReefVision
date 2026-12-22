@@ -7,8 +7,10 @@ remain loadable. Architecture construction and all training use explicit inputs.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+from contextlib import ExitStack
 from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
@@ -18,6 +20,50 @@ from typing import Any, NoReturn, cast
 from reefvision.config import Settings
 from reefvision.domain.errors import ValidationError
 from reefvision.ml.dependencies import configure_provider_runtime
+from reefvision.storage.projects import filesystem_io_path
+
+
+def verify_training_membership(trainer: Any) -> None:
+    """Stop before the first epoch if the provider silently discarded frozen inputs."""
+    from ultralytics.data.utils import IMG_FORMATS
+
+    data = filesystem_io_path(Path(trainer.args.data))
+    manifest = data.parent.parent / "dataset-manifest.json"
+    frozen = (
+        json.loads(manifest.read_text(encoding="utf-8"))["items"]
+        if data.is_file() and manifest.is_file()
+        else None
+    )
+    counts = {}
+    for split, folder, loader in (
+        ("train", trainer.data["train"], trainer.train_loader),
+        ("validation", trainer.data.get("val") or trainer.data.get("test"), trainer.test_loader),
+    ):
+        directory = filesystem_io_path(Path(folder)).resolve()
+        if frozen is None:
+            expected = sorted(
+                str(p) for p in directory.rglob("*") if p.suffix.lower()[1:] in IMG_FORMATS
+            )
+        else:
+            declared = (data.parent / row["image_path"] for row in frozen)
+            expected = sorted(str(p) for p in declared if p.parent == directory)
+        provider_dataset = loader.dataset
+        if split == "train":
+            fraction = float(getattr(trainer.args, "fraction", 1.0))
+            expected = expected[: round(len(expected) * fraction)]
+        if hasattr(provider_dataset, "im_files"):
+            accepted = provider_dataset.im_files
+        else:
+            accepted = [row[0] for row in provider_dataset.samples]
+        received = sorted(str(filesystem_io_path(Path(p)).resolve()) for p in accepted)
+        if expected != received:
+            raise ValidationError(
+                f"Frozen {split} membership mismatch: expected {len(expected)} images, "
+                f"accepted {len(received)}. Training stopped before optimization."
+            )
+        counts[split] = {"expected": len(expected), "accepted": len(received)}
+    receipt = filesystem_io_path(Path(trainer.save_dir)) / "reefvision-dataset-membership.json"
+    receipt.write_text(json.dumps(counts, indent=2), encoding="utf-8")
 
 
 def _deny_download(*args: Any, **kwargs: Any) -> NoReturn:
@@ -61,6 +107,10 @@ def configure_local_training_runtime(settings: Settings | None = None) -> None:
     data_utils = import_module("ultralytics.data.utils")
     tasks = import_module("ultralytics.nn.tasks")
     tuner = import_module("ultralytics.engine.tuner")
+    callbacks = import_module("ultralytics.utils.callbacks").default_callbacks
+    guards = callbacks["on_pretrain_routine_end"]
+    if verify_training_membership not in guards:
+        guards.append(verify_training_membership)
     vars(checks)["check_pip_update_available"] = _no_update_check
     vars(checks)["check_font"] = _local_font
     vars(data_utils)["check_font"] = _local_font
@@ -74,6 +124,38 @@ def configure_local_training_runtime(settings: Settings | None = None) -> None:
     vars(data_utils)["download"] = _deny_download
     # Native tuning launches a fresh interpreter; install the same policy there.
     vars(tuner)["subprocess"] = SimpleNamespace(run=_run_local_trial)
+
+
+def build_detector(
+    source: str, device: str | int, isolated_worker: ExitStack | None
+) -> tuple[Any, bool]:
+    """Recover an unavailable CPU convolution during scratch initialization only."""
+    from ultralytics import YOLO  # type: ignore[attr-defined]  # Dynamic re-export
+
+    scratch = Path(source).suffix.lower() in {".yaml", ".yml"}
+    if isolated_worker is None or device != "cpu" or not scratch:
+        return YOLO(source), False
+
+    import torch
+
+    backend = torch.backends.mkldnn
+    if not backend.enabled:
+        return YOLO(source), False
+
+    # YOLO runs a dummy forward to determine strides after initializing weights.
+    # Restore that draw before rebuilding. No checkpoint load or fit is retried.
+    rng = torch.get_rng_state()
+    try:
+        return YOLO(source), False
+    except RuntimeError as exc:
+        if str(exc) != "could not create a primitive":
+            raise
+
+    # This flag affects the entire process, so keep it local to the dedicated child.
+    isolated_worker.callback(setattr, backend, "enabled", backend.enabled)
+    backend.enabled = False  # type: ignore[assignment]  # Writable PyTorch descriptor
+    torch.set_rng_state(rng)
+    return YOLO(source), True
 
 
 def architecture_source(source: str) -> str:
@@ -90,6 +172,9 @@ def local_training_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
         if result.get(key):
             raise ValidationError(f"Training '{key}' is controlled by ReefVision initialization")
     result.update(pretrained=False, amp=False)
+    for key in ("data", "project"):
+        if key in result:
+            result[key] = str(filesystem_io_path(Path(result[key])))
     return result
 
 

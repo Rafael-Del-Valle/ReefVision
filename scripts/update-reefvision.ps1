@@ -48,7 +48,7 @@ function Get-UpdateDependencyFiles {
         (Join-Path $RepoPath "apps\web\package-lock.json"),
         (Join-Path $RepoPath "apps\web\src-tauri\Cargo.toml"),
         (Join-Path $RepoPath "apps\web\src-tauri\tauri.conf.json"),
-        (Join-Path $RepoPath "requirements\providers-windows-cu121-py312.txt")
+        (Join-Path $RepoPath "requirements\providers-windows-cu126-py312.txt")
     ) | Where-Object { Test-Path $_ -PathType Leaf }
 }
 
@@ -475,7 +475,7 @@ try {
 
     if ($setupNeeded) {
         Write-ReefVisionCommandStep "Running ReefVision setup"
-        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoPath "scripts\bootstrap.ps1") -ProviderRequirementsFile "requirements/providers-windows-cu121-py312.txt"
+        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoPath "scripts\bootstrap.ps1") -ProviderRequirementsFile "requirements/providers-windows-cu126-py312.txt"
         if ($LASTEXITCODE -ne 0) {
             throw "ReefVision setup failed."
         }

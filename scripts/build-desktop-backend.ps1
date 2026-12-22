@@ -44,11 +44,11 @@ $BundledRuntimeLibraries = foreach ($library in $RequiredRuntimeLibraries) {
     }
 }
 
-$OutputRoot = Join-Path $Root ".desktop\release-1.0.3\pyinstaller\$TargetTriple"
+$OutputRoot = Join-Path $Root ".desktop\release-2.0.6\pyinstaller\$TargetTriple"
 $DistPath = Join-Path $OutputRoot "dist"
 $WorkPath = Join-Path $OutputRoot "work"
 $SpecPath = Join-Path $OutputRoot "spec"
-$BinariesPath = Join-Path $Root ".desktop\release-1.0.3\backend"
+$BinariesPath = Join-Path $Root ".desktop\release-2.0.6\backend"
 $PackagedBackendPath = Join-Path $BinariesPath "reefvision-api"
 $ProviderRuntimePath = Join-Path $Root ".desktop\provider-runtime"
 $VdaRuntimeRoot = Join-Path $ProviderRuntimePath "video-depth-anything"
@@ -57,6 +57,10 @@ $VdaManifestPath = Join-Path $VdaRuntimeRoot "source-manifest.json"
 $ExpectedVdaCommit = "4f5ae23172ba60fd7bc11ef671cca678842c7072"
 $ApiRoot = Join-Path $Root "apps\api"
 $DesktopEntrypoint = Join-Path $ApiRoot "reefvision\desktop.py"
+$CopernicusWorkerPath = Join-Path $ApiRoot "reefvision\services\copernicus_worker.py"
+if (-not (Test-Path -LiteralPath $CopernicusWorkerPath -PathType Leaf)) {
+    throw "Required Copernicus worker source is missing: $CopernicusWorkerPath"
+}
 $AlembicIni = Join-Path $ApiRoot "alembic.ini"
 $MigrationsDir = Join-Path $ApiRoot "migrations"
 $ConfigRoot = Join-Path $Root "config"
@@ -143,6 +147,7 @@ function Assert-ReefVisionModelCatalog {
     }
 }
 $CollectedProviderPackages = @(
+    "ml_dtypes",
     "torch",
     "torchvision",
     "ultralytics",
@@ -154,6 +159,7 @@ $CollectedProviderPackages = @(
     "yaml",
     "pandas",
     "polars",
+    "_polars_runtime_compat",
     "scipy",
     "lap",
     "seaborn",
@@ -166,9 +172,13 @@ $CollectedProviderPackages = @(
     "sentencepiece",
     "pydantic",
     "pydantic_core",
-    "pydantic_settings"
+    "pydantic_settings",
+    "wasmtime"
 )
 $ProviderMetadataPackages = @(
+    "onnx",
+    "ml-dtypes",
+    "protobuf",
     "numpy",
     "matplotlib",
     "opencv-contrib-python",
@@ -181,6 +191,7 @@ $ProviderMetadataPackages = @(
     "torchvision",
     "psutil",
     "polars",
+    "polars-runtime-compat",
     "pandas",
     "seaborn",
     "ultralytics-thop",
@@ -192,6 +203,7 @@ $ProviderMetadataPackages = @(
     "tokenizers",
     "safetensors",
     "sentencepiece",
+    "wasmtime",
     "pydantic",
     "pydantic-core",
     "pydantic-settings"
@@ -348,6 +360,12 @@ $Arguments = @(
     $SpecPath,
     "--paths",
     $ApiRoot,
+    "--exclude-module",
+    "sleap",
+    "--exclude-module",
+    "sleap_nn",
+    "--exclude-module",
+    "sleap_io",
     "--collect-submodules",
     "alembic",
     "--collect-submodules",
@@ -362,6 +380,10 @@ $Arguments = @(
     "imageio_ffmpeg",
     "--copy-metadata",
     "imageio-ffmpeg",
+    "--hidden-import",
+    "onnx.checker",
+    "--hidden-import",
+    "onnx.onnx_cpp2py_export",
     "--hidden-import",
     "uvicorn.logging",
     "--hidden-import",
@@ -386,8 +408,17 @@ $Arguments = @(
     "${VdaRuntimeRoot};provider-runtime/video-depth-anything",
     "--add-data",
     "${Mavic3TCalibrationPath};reefvision/data/camera_calibrations",
+    "--add-data",
+    "${CopernicusWorkerPath};reefvision/services",
     $DesktopEntrypoint
 )
+
+$FrozenRuntimeCheck = Join-Path $PSScriptRoot "check-frozen-runtime.py"
+$ExcludedBuildModules = @(& $VenvPython $FrozenRuntimeCheck --excluded-modules)
+if ($LASTEXITCODE -ne 0) { throw "Could not determine frozen runtime exclusions." }
+foreach ($module in $ExcludedBuildModules) {
+    $Arguments += @("--exclude-module", $module)
+}
 
 foreach ($package in $CollectedProviderPackages) {
     $Arguments += @("--collect-all", $package)
@@ -421,6 +452,10 @@ $env:YOLO_CONFIG_DIR = $ResolvedProviderRuntimePath
 
 try {
     Write-ReefVisionStep "Checking pinned provider dependencies before packaging"
+    & $VenvPython -c "from reefvision.desktop import require_polars_training_runtime; require_polars_training_runtime()"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Training metrics runtime preflight failed. Check the pinned Polars compatibility wheel."
+    }
     & $VenvPython -c "from pathlib import Path; from reefvision.desktop import require_scale_assistant_marker_runtime; from reefvision.ml.dependencies import configure_provider_runtime, require_all_implemented_providers_ready; configure_provider_runtime(data_dir=Path(r'$ResolvedProviderRuntimePath')); require_all_implemented_providers_ready(); require_scale_assistant_marker_runtime()"
     if ($LASTEXITCODE -ne 0) {
         throw "Pinned provider or Scale Assistant marker-runtime preflight failed. Rerun .\scripts\bootstrap.ps1."
@@ -433,7 +468,7 @@ try {
     }
 
     Write-ReefVisionStep "Checking optional AI provider dependencies before packaging"
-    & $VenvPython -c "import importlib.metadata as m; expected={'transformers':'4.57.2','huggingface-hub':'0.36.0','hf-xet':'1.4.3','tokenizers':'0.22.1','safetensors':'0.7.0','sentencepiece':'0.2.1'}; actual={k:m.version(k) for k in expected}; bad={k:(expected[k],actual[k]) for k in expected if actual[k] != expected[k]}; assert not bad, f'advanced provider version mismatch: {bad}'; import transformers, huggingface_hub, tokenizers, safetensors, sentencepiece; print('Advanced provider packaging runtime OK:', actual)"
+    & $VenvPython (Join-Path $PSScriptRoot "check-advanced-provider-runtime.py")
     if ($LASTEXITCODE -ne 0) {
         throw "Pinned advanced-provider runtime preflight failed. Rerun .\scripts\bootstrap.ps1."
     }
@@ -445,7 +480,7 @@ try {
     }
 
     Write-ReefVisionStep "Building the packaged FastAPI sidecar with PyInstaller"
-    & $PyInstaller @Arguments
+    & $VenvPython -m PyInstaller @Arguments
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed while building the ReefVision desktop sidecar."
     }
@@ -484,6 +519,9 @@ Write-Host (
     "Packaged Pydantic Core extension: " +
     $PydanticCoreBinaries[0].FullName
 ) -ForegroundColor DarkGray
+
+& $VenvPython $FrozenRuntimeCheck --bundle $SourceBundle --stage-onnx
+if ($LASTEXITCODE -ne 0) { throw "Frozen module audit or ONNX library verification failed." }
 
 & $VenvPython $ModelAuditScript --catalog $ModelCatalogFile --runtime-root $SourceBundle
 if ($LASTEXITCODE -ne 0) { throw "Packaged backend contains prohibited model assets." }
@@ -542,11 +580,11 @@ if (Test-Path $TorchLibPath -PathType Container) {
 
 if (Test-Path $PackagedBackendPath) {
     $ResolvedBackendPath = [System.IO.Path]::GetFullPath($PackagedBackendPath)
-    $ExpectedBackendPath = [System.IO.Path]::GetFullPath((Join-Path $Root ".desktop\release-1.0.3\backend\reefvision-api"))
+    $ExpectedBackendPath = [System.IO.Path]::GetFullPath((Join-Path $Root ".desktop\release-2.0.6\backend\reefvision-api"))
     if ($ResolvedBackendPath -ne $ExpectedBackendPath) { throw "Unsafe backend staging path: $ResolvedBackendPath" }
     # Preserve prior staged files rather than deleting a possible researcher model.
     # Keep preserved builds outside the Tauri resource directory.
-    $ArchiveRoot = Join-Path $Root ".desktop\release-1.0.3\previous-backends"
+    $ArchiveRoot = Join-Path $Root ".desktop\release-2.0.6\previous-backends"
     New-Item -ItemType Directory -Path $ArchiveRoot -Force | Out-Null
     $ArchiveDestination = Join-Path $ArchiveRoot ([Guid]::NewGuid().ToString('N'))
     $ResolvedArchive = [System.IO.Path]::GetFullPath($ArchiveDestination)
@@ -559,7 +597,8 @@ if (Test-Path $LegacyTargetExe -PathType Leaf) {
     Remove-Item -LiteralPath $LegacyTargetExe -Force
 }
 
-Copy-Item -LiteralPath $SourceBundle -Destination $PackagedBackendPath -Recurse
+& $VenvPython (Join-Path $PSScriptRoot "stage-desktop-backend.py") $SourceBundle $PackagedBackendPath
+if ($LASTEXITCODE -ne 0) { throw "Staging the frozen desktop backend failed." }
 $StagedPydanticCoreBinaries = @(
     Get-ChildItem `
         -LiteralPath (Join-Path $PackagedBackendPath "_internal\pydantic_core") `

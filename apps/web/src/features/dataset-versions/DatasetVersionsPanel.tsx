@@ -1,5 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormEvent, useEffect, useState } from "react";
+import { FrozenPartitionReview } from "./FrozenPartitionReview";
+import "./partition-review.css";
 
 import {
   createDatasetExport,
@@ -42,7 +44,15 @@ const splitMethodOptions: Array<{ value: DatasetSplitMethod; label: string }> =
     { value: "none", label: "No split assignment" },
   ];
 
-export function DatasetVersionsPanel({ project }: { project: Project }) {
+export function DatasetVersionsPanel({
+  project,
+  initialVersionId,
+  onTrainDataset,
+}: {
+  project: Project;
+  initialVersionId?: string;
+  onTrainDataset?: (id: string, suggestedTask: "detect" | "segment") => void;
+}) {
   const queryClient = useQueryClient();
   const [name, setName] = useState("");
   const [notes, setNotes] = useState("");
@@ -66,9 +76,12 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
   const [manualAssignments, setManualAssignments] = useState<
     Record<string, DatasetSplit>
   >({});
-  const [selectedVersionId, setSelectedVersionId] = useState<string>("");
+  const [selectedVersionId, setSelectedVersionId] = useState(
+    initialVersionId ?? "",
+  );
   const [compareVersionId, setCompareVersionId] = useState<string>("");
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [previewEdited, setPreviewEdited] = useState(false);
 
   const versions = useQuery({
     queryKey: ["dataset_versions", project.id],
@@ -129,6 +142,8 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
     mutationFn: (payload: DatasetVersionCreatePayload) =>
       createDatasetVersion(project.id, payload),
     onSuccess: async (createdVersion) => {
+      preview.reset();
+      setPreviewEdited(false);
       setName("");
       setNotes("");
       setParentVersionId(createdVersion.id);
@@ -151,6 +166,7 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
   });
 
   useEffect(() => {
+    if (!versions.data) return;
     if (!versions.data?.length) {
       setSelectedVersionId("");
       setCompareVersionId("");
@@ -211,6 +227,7 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
 
   function submitPreview(event: FormEvent) {
     event.preventDefault();
+    setPreviewEdited(false);
     preview.mutate(buildPayload());
   }
 
@@ -226,7 +243,16 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
 
       <div className="versions-layout">
         <div className="versions-creator">
-          <form className="version-form" onSubmit={submitPreview}>
+          <form
+            className="version-form"
+            onSubmit={submitPreview}
+            onChange={() => setPreviewEdited(true)}
+          >
+            <p>
+              Freeze reviewed images and annotations before training. Use
+              training images to fit the model, validation to choose settings,
+              and test once to measure the final model.
+            </p>
             <label>
               Version name
               <input
@@ -284,6 +310,11 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
                 />
               </label>
             </div>
+            <p className="annotation-helper">
+              Give related images the same group key in Media, such as a
+              recording, animal, colony or site. Related views across splits can
+              make evaluation look more accurate than it is.
+            </p>
 
             <div className="version-form-row">
               <label>
@@ -384,9 +415,16 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
                 <span>{preview.data.resolved_split_method}</span>
               </div>
               <div className="version-preview-metrics">
+                {previewEdited && (
+                  <p role="status">
+                    The form has changed. Preview again to update these counts
+                    before freezing.
+                  </p>
+                )}
                 <span>{preview.data.eligible_image_count} images</span>
                 <span>
-                  {preview.data.eligible_annotation_count} annotations
+                  {preview.data.eligible_annotation_count} boxes ·{" "}
+                  {preview.data.eligible_mask_annotation_count ?? 0} masks
                 </span>
                 <span>
                   {preview.data.missing_group_key_count} missing group keys
@@ -397,7 +435,10 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
                   <div key={summary.split} className="version-split-card">
                     <strong>{summary.split}</strong>
                     <span>{summary.image_count} images</span>
-                    <span>{summary.annotation_count} annotations</span>
+                    <span>
+                      {summary.annotation_count} boxes ·{" "}
+                      {summary.mask_annotation_count ?? 0} masks
+                    </span>
                   </div>
                 ))}
               </div>
@@ -408,10 +449,14 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
                   ))}
                 </div>
               )}
-              <div className="version-class-counts">
+              <div
+                className="version-class-counts"
+                aria-label="Object counts across the preview"
+              >
                 {preview.data.per_class_counts.map((item) => (
                   <span key={item.label_class_id} className="count-chip">
-                    {item.class_name}: {item.count}
+                    {item.class_name}: {item.count} boxes ·{" "}
+                    {item.mask_count ?? 0} masks
                   </span>
                 ))}
               </div>
@@ -422,24 +467,27 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
                       <div>
                         <strong>{image.original_filename}</strong>
                         <p>
-                          {image.annotation_count} annotations
+                          {image.annotation_count} boxes ·{" "}
+                          {image.mask_annotation_count ?? 0} masks
                           {image.group_key
                             ? ` | ${image.group_key}`
                             : " | no group key"}
                         </p>
                       </div>
                       <select
+                        aria-label={`Split for ${image.original_filename}`}
                         value={
                           manualAssignments[image.image_id] ??
                           image.proposed_split
                         }
-                        onChange={(event) =>
+                        onChange={(event) => {
+                          setPreviewEdited(true);
                           setManualAssignments((current) => ({
                             ...current,
                             [image.image_id]: event.target
                               .value as DatasetSplit,
-                          }))
-                        }
+                          }));
+                        }}
                       >
                         {splitOptions.map((option) => (
                           <option key={option.value} value={option.value}>
@@ -480,7 +528,10 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
                   v{version.version_number} - {version.name}
                 </strong>
                 <span>{version.image_count} images</span>
-                <span>{version.annotation_count} annotations</span>
+                <span>
+                  {version.annotation_count} boxes ·{" "}
+                  {version.mask_annotation_count ?? 0} masks
+                </span>
                 <small>{version.manifest_sha256.slice(0, 12)}...</small>
               </button>
             ))}
@@ -511,7 +562,32 @@ export function DatasetVersionsPanel({ project }: { project: Project }) {
               <p className="annotation-helper">
                 {selectedVersion.notes || "No version notes."}
               </p>
+              {manifest.data && (
+                <FrozenPartitionReview manifest={manifest.data.manifest_json} />
+              )}
+              {manifest.error && <p role="alert">{manifest.error.message}</p>}
+              {onTrainDataset && selectedVersion.status === "complete" && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onTrainDataset(
+                      selectedVersion.id,
+                      selectedVersion.annotation_count === 0 &&
+                        (selectedVersion.mask_annotation_count ?? 0) > 0
+                        ? "segment"
+                        : "detect",
+                    )
+                  }
+                >
+                  Train with this version
+                </button>
+              )}
               <div className="version-preview-metrics">
+                <span>
+                  {selectedVersion.image_count} images ·{" "}
+                  {selectedVersion.annotation_count} boxes ·{" "}
+                  {selectedVersion.mask_annotation_count ?? 0} masks
+                </span>
                 <span>Status: {selectedVersion.status}</span>
                 <span>Schema: {selectedVersion.schema_version}</span>
                 <span>App: {selectedVersion.reefvision_version}</span>

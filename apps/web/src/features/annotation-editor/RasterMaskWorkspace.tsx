@@ -1,5 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 
 import {
   getAnnotationSession,
@@ -41,6 +47,8 @@ interface RasterMaskWorkspaceProps {
   onReturnToMasks: () => void;
   onReturnToBoxes: () => void;
   onClose: () => void;
+  renditionUrl?: string;
+  adjustmentControls?: ReactNode;
 }
 
 type MaskAwareAnnotationSession = AnnotationSession & {
@@ -53,12 +61,14 @@ export function RasterMaskWorkspace({
   onReturnToMasks,
   onReturnToBoxes,
   onClose,
+  renditionUrl,
+  adjustmentControls,
 }: RasterMaskWorkspaceProps) {
   const queryClient = useQueryClient();
   const [selectedMaskId, setSelectedMaskId] = useState<string | null>(null);
   const [createAnotherMaskRequested, setCreateAnotherMaskRequested] =
     useState(false);
-  const [activeClassId, setActiveClassId] = useState<string | null>(null);
+  const [paintClassId, setPaintClassId] = useState<string | null>(null);
   const [mode, setMode] = useState<RasterEditMode>("paint");
   const [brushRadius, setBrushRadius] = useState(12);
   const [fillTolerance, setFillTolerance] = useState(24);
@@ -67,7 +77,7 @@ export function RasterMaskWorkspace({
   const [clipboardMessage, setClipboardMessage] = useState<string | null>(null);
 
   const sessionQuery = useQuery({
-    queryKey: ["annotation-session", imageId],
+    queryKey: ["annotation-session", project.id, imageId],
     queryFn: ({ signal }) => getAnnotationSession(imageId, signal),
     refetchOnWindowFocus: false,
   });
@@ -96,12 +106,13 @@ export function RasterMaskWorkspace({
     setMode("paint");
   }, [imageId]);
 
-  useEffect(() => {
-    const firstClass = session?.label_classes.find((item) => item.is_active);
-    if (activeClassId === null && firstClass) {
-      setActiveClassId(firstClass.id);
-    }
-  }, [activeClassId, session?.label_classes]);
+  const activeClasses = session?.label_classes.filter(
+    (label) => label.is_active,
+  );
+  const preferredId = selectedMaskClassId ?? paintClassId;
+  const activeClassId =
+    activeClasses?.find((label) => label.id === preferredId)?.id ??
+    (selectedMask ? null : (activeClasses?.[0]?.id ?? null));
 
   useEffect(() => {
     const nextSelection = resolveRasterMaskSelection(
@@ -113,12 +124,6 @@ export function RasterMaskWorkspace({
       setSelectedMaskId(nextSelection);
     }
   }, [createAnotherMaskRequested, rasterMasks, selectedMaskId]);
-
-  useEffect(() => {
-    if (!createAnotherMaskRequested && selectedMaskClassId) {
-      setActiveClassId(selectedMaskClassId);
-    }
-  }, [createAnotherMaskRequested, selectedMaskClassId]);
 
   const editMutation = useMutation({
     mutationFn: (points: Point[]) => {
@@ -136,7 +141,7 @@ export function RasterMaskWorkspace({
       });
     },
     onSuccess: async (response) => {
-      setActiveClassId(response.mask_annotation.label_class_id);
+      setPaintClassId(response.mask_annotation.label_class_id);
       const deleted = response.mask_annotation.deleted_at !== null;
       if (deleted) {
         setSelectedMaskId(null);
@@ -147,7 +152,7 @@ export function RasterMaskWorkspace({
       }
       setCreateAnotherMaskRequested(false);
       await queryClient.invalidateQueries({
-        queryKey: ["project-images", project.id],
+        queryKey: ["images", project.id],
       });
       await queryClient.invalidateQueries({
         queryKey: ["skeleton-analyses", response.mask_annotation.id],
@@ -169,11 +174,11 @@ export function RasterMaskWorkspace({
       });
     },
     onSuccess: async (response) => {
-      setActiveClassId(response.mask_annotation.label_class_id);
+      setPaintClassId(response.mask_annotation.label_class_id);
       await sessionQuery.refetch();
       setSelectedMaskId(response.mask_annotation.id);
       await queryClient.invalidateQueries({
-        queryKey: ["project-images", project.id],
+        queryKey: ["images", project.id],
       });
     },
   });
@@ -193,7 +198,7 @@ export function RasterMaskWorkspace({
         "Duplicated the raster pixels as a new unverified mask.",
       );
       await queryClient.invalidateQueries({
-        queryKey: ["project-images", project.id],
+        queryKey: ["images", project.id],
       });
     },
   });
@@ -324,6 +329,7 @@ export function RasterMaskWorkspace({
       <div className="annotation-editor-body">
         <aside className="annotation-tool-rail" aria-label="Annotation tools" />
         <aside className="annotation-editor-sidebar">
+          {adjustmentControls}
           <section className="annotation-sidebar-section">
             <div className="section-heading">
               <div>
@@ -425,7 +431,11 @@ export function RasterMaskWorkspace({
                   <button
                     type="button"
                     className="annotation-class-button"
-                    disabled={editMutation.isPending || classMutation.isPending}
+                    disabled={
+                      !labelClass.is_active ||
+                      editMutation.isPending ||
+                      classMutation.isPending
+                    }
                     onClick={() => {
                       if (
                         selectedMask &&
@@ -434,7 +444,7 @@ export function RasterMaskWorkspace({
                         classMutation.mutate(labelClass.id);
                         return;
                       }
-                      setActiveClassId(labelClass.id);
+                      setPaintClassId(labelClass.id);
                     }}
                   >
                     <span
@@ -461,6 +471,7 @@ export function RasterMaskWorkspace({
                 className="secondary"
                 disabled={rasterMasks.length === 0 || editMutation.isPending}
                 onClick={() => {
+                  setPaintClassId(selectedMaskClassId);
                   setCreateAnotherMaskRequested(true);
                   setSelectedMaskId(null);
                   setMode("paint");
@@ -524,7 +535,7 @@ export function RasterMaskWorkspace({
                     onClick={() => {
                       setCreateAnotherMaskRequested(false);
                       setSelectedMaskId(mask.id);
-                      setActiveClassId(mask.label_class_id);
+                      setPaintClassId(mask.label_class_id);
                     }}
                   >
                     {labelClass?.name ?? "Unassigned"} | r{mask.revision} |{" "}
@@ -537,6 +548,7 @@ export function RasterMaskWorkspace({
 
           <section className="annotation-sidebar-section">
             <SkeletonAnalysisPanel
+              projectId={project.id}
               selectedMask={selectedSkeletonMask}
               documentDirty={editMutation.isPending || classMutation.isPending}
               onOverlayChange={setSkeletonOverlay}
@@ -567,7 +579,7 @@ export function RasterMaskWorkspace({
             label="Raster mask viewport"
           >
             <img
-              src={imageDisplayUrl(image.id)}
+              src={renditionUrl ?? imageDisplayUrl(image.id)}
               alt={image.original_filename}
               draggable={false}
               style={{ display: "block", width: "100%", height: "100%" }}

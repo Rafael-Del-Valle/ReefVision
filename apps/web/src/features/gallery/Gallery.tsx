@@ -13,6 +13,9 @@ import {
   type Project,
   type ProjectImageListItem,
 } from "../../api/client";
+import { ImageCollectionTable } from "./ImageCollectionTable";
+import { openGalleryPoseStill } from "../video/poseActiveLearningApi";
+import "./mediaCollection.css";
 import { AnnotationImportControls } from "./AnnotationImportControls";
 import {
   EmptyState,
@@ -55,11 +58,13 @@ const IMAGE_IMPORT_BATCH_SIZE = 10;
 
 function ImageCard({
   image,
+  focused,
   selected,
   onToggleSelected,
   onOpenAnnotation,
 }: {
   image: ProjectImageListItem;
+  focused: boolean;
   selected: boolean;
   onToggleSelected: (imageId: string) => void;
   onOpenAnnotation?: (imageId: string) => void;
@@ -79,8 +84,11 @@ function ImageCard({
 
   useEffect(() => {
     setGroupKey(image.group_key ?? "");
+  }, [image.group_key]);
+
+  useEffect(() => {
     setStatus(image.annotation_status);
-  }, [image]);
+  }, [image.annotation_status]);
 
   // A thumbnail job can finish after an earlier 404. Retry only when its
   // persisted path changes; ordinary query refreshes must not retry a
@@ -108,6 +116,7 @@ function ImageCard({
       aria-label={`${image.original_filename}, ${image.annotation_count} annotations, ${status}`}
       onDoubleClick={() => onOpenAnnotation?.(image.id)}
       onKeyDown={(event: KeyboardEvent<HTMLElement>) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === "Enter") onOpenAnnotation?.(image.id);
         if (event.key === " ") {
           event.preventDefault();
@@ -120,7 +129,7 @@ function ImageCard({
           <img
             src={thumbnailUrl}
             alt={`Thumbnail of ${image.original_filename}`}
-            loading="lazy"
+            loading={focused ? "eager" : "lazy"}
             decoding="async"
             onError={() => setThumbnailFailed(true)}
           />
@@ -163,6 +172,14 @@ function ImageCard({
         </div>
         <details className="image-card-details">
           <summary>Image details</summary>
+          {typeof image.mpo_auxiliary_frame_count === "number" && (
+            <p>
+              Multi-picture JPEG. Annotation and inference use the primary view
+              (frame 0). The original file preserves{" "}
+              {image.mpo_auxiliary_frame_count} auxiliary{" "}
+              {image.mpo_auxiliary_frame_count === 1 ? "image" : "images"}.
+            </p>
+          )}
           <label>
             Image status
             <select
@@ -456,6 +473,9 @@ function FocusedImagePreview({ image }: { image: ProjectImageListItem }) {
 
 type GalleryProps = {
   project: Project;
+  annotationImportRequest?: number;
+  purpose?: "media" | "annotation";
+  onOpenPoseSource?: (videoId: string) => void;
   onOpenAnnotation?: (imageId: string) => void;
   onInferenceSelectionChange?: (imageIds: string[]) => void;
   onFocusedImageChange?: (imageId: string | null) => void;
@@ -470,6 +490,9 @@ export function Gallery(props: GalleryProps) {
 
 function GalleryContent({
   project,
+  annotationImportRequest,
+  purpose = "media",
+  onOpenPoseSource,
   onOpenAnnotation,
   onInferenceSelectionChange,
   onFocusedImageChange,
@@ -484,6 +507,10 @@ function GalleryContent({
   );
   const activeThumbnail = useRef<HTMLButtonElement | null>(null);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
+  const thumbnailPoll = useRef<{
+    pendingKey: string;
+    firstLoad: number;
+  } | null>(null);
   const [page, setPage] = useState(initialPreference.current.page);
   const [pageDraft, setPageDraft] = useState(
     String(initialPreference.current.page),
@@ -515,6 +542,34 @@ function GalleryContent({
     "filename" | "newest" | "oldest" | "annotations"
   >("newest");
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const annotationImportRef = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (annotationImportRequest) {
+      setShowAdvanced(true);
+      annotationImportRef.current?.querySelector("summary")?.focus();
+    }
+  }, [annotationImportRequest]);
+  const viewKey = "reefvision:media:view:" + project.id;
+  const [collectionView, setCollectionView] = useState<"gallery" | "table">(
+    () => {
+      try {
+        return localStorage.getItem(viewKey) === "table" ? "table" : "gallery";
+      } catch {
+        return "gallery";
+      }
+    },
+  );
+  function changeView(next: "gallery" | "table") {
+    setCollectionView(next);
+    try {
+      localStorage.setItem(viewKey, next);
+    } catch {
+      /* The view still works without storage. */
+    }
+  }
+  const openPose = useMutation({
+    mutationFn: (imageId: string) => openGalleryPoseStill(project.id, imageId),
+  });
 
   useEffect(() => {
     if (folderInput.current) {
@@ -525,11 +580,31 @@ function GalleryContent({
 
   const images = useQuery<ImagePage>({
     queryKey: ["images", project.id, page, filters, sortBy],
-    refetchInterval: (query) =>
-      galleryPendingThumbnailRefetchMs(
-        query.state.data,
-        query.state.dataUpdateCount,
-      ),
+    refetchInterval: (query) => {
+      const { data, dataUpdateCount, error } = query.state;
+      if (error !== null) return false;
+      const pending = data?.items
+        .filter((item) => !item.thumbnail_path)
+        .map((item) => item.id)
+        .sort();
+      if (!pending?.length) {
+        thumbnailPoll.current = null;
+        return false;
+      }
+      // A different set of pending assets gets its own bounded refresh window.
+      const pendingKey = JSON.stringify([query.queryHash, pending]);
+      const previous = thumbnailPoll.current;
+      const firstLoad =
+        previous?.pendingKey === pendingKey &&
+        dataUpdateCount >= previous.firstLoad
+          ? previous.firstLoad
+          : dataUpdateCount;
+      thumbnailPoll.current = { pendingKey, firstLoad };
+      return galleryPendingThumbnailRefetchMs(
+        data,
+        dataUpdateCount - firstLoad + 1,
+      );
+    },
     queryFn: ({ signal }) =>
       getImages(
         project.id,
@@ -596,11 +671,9 @@ function GalleryContent({
   useEffect(() => {
     setSelectedImageIds([]);
   }, [
-    page,
     filters.filename,
     filters.annotationStatus,
     filters.groupKey,
-    sortBy,
     project.id,
   ]);
 
@@ -825,9 +898,11 @@ function GalleryContent({
   return (
     <WorkspaceShell
       className="gallery-panel"
-      eyebrow="Images & annotation"
-      title="Project gallery"
-      description={`Browse, select, and annotate imagery in ${project.name}.`}
+      title={
+        purpose === "annotation"
+          ? "Choose an image to annotate"
+          : "Project gallery"
+      }
       actions={
         <div className="import-actions">
           <label className="button-label">
@@ -883,7 +958,132 @@ function GalleryContent({
       )}
       {report && <ImportSummary report={report} />}
 
-      {focusedImage && (
+      <div className="media-collection-controls">
+        <div
+          className="media-view-switch"
+          role="group"
+          aria-label="Collection view"
+        >
+          <button
+            type="button"
+            aria-pressed={collectionView === "gallery"}
+            onClick={() => changeView("gallery")}
+          >
+            Gallery view
+          </button>
+          <button
+            type="button"
+            aria-pressed={collectionView === "table"}
+            onClick={() => changeView("table")}
+          >
+            Table view
+          </button>
+          {images.data && (
+            <span>
+              {images.data.total.toLocaleString()}{" "}
+              {images.data.total === 1 ? "image" : "images"}
+            </span>
+          )}
+        </div>
+        <form className="gallery-filters" onSubmit={applyFilters}>
+          <label>
+            Filename
+            <input
+              value={filenameDraft}
+              placeholder="Search filenames"
+              onChange={(event) => {
+                const value = event.target.value;
+                setFilenameDraft(value);
+                setFilters((current) => ({
+                  ...current,
+                  filename: value.trim(),
+                }));
+                setPage(1);
+              }}
+            />
+          </label>
+          <label>
+            Filter status
+            <select
+              value={statusDraft}
+              onChange={(event) => setStatusDraft(event.target.value)}
+            >
+              {statuses.map((item) => (
+                <option key={item.value || "all"} value={item.value}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Group key
+            <input
+              value={groupDraft}
+              placeholder="Filter related images"
+              onChange={(event) => setGroupDraft(event.target.value)}
+            />
+          </label>
+          <label>
+            Sort
+            <select
+              value={sortBy}
+              onChange={(event) => {
+                setSortBy(event.target.value as typeof sortBy);
+                setPage(1);
+              }}
+            >
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+              <option value="filename">Filename</option>
+              <option value="annotations">Annotation count</option>
+            </select>
+          </label>
+          <button type="submit">Apply filters</button>
+          <button type="button" className="secondary" onClick={resetFilters}>
+            Clear
+          </button>
+        </form>
+
+        <div className="gallery-selection-toolbar" aria-live="polite">
+          <strong>{selectedImageIds.length} selected</strong>
+          <button
+            type="button"
+            className="secondary"
+            disabled={visibleImages.length === 0}
+            onClick={() =>
+              setSelectedImageIds((current) =>
+                Array.from(
+                  new Set([
+                    ...current,
+                    ...visibleImages.map((image) => image.id),
+                  ]),
+                ),
+              )
+            }
+          >
+            Select all visible
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            disabled={selectedImageIds.length === 0}
+            onClick={() => setSelectedImageIds([])}
+          >
+            Clear selection
+          </button>
+          {images.data?.items.some((item) => !item.thumbnail_path) && (
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => void images.refetch()}
+            >
+              Refresh pending thumbnails
+            </button>
+          )}
+        </div>
+      </div>
+
+      {focusedImage && collectionView === "gallery" && (
         <section
           className="rv-media-workbench"
           aria-label="Image workbench"
@@ -893,39 +1093,6 @@ function GalleryContent({
           onKeyDown={handleViewerKeyDown}
         >
           <div className="rv-media-viewer">
-            <div className="rv-media-viewer-toolbar">
-              <div>
-                <p className="eyebrow">Focused image</p>
-                <strong title={focusedImage.original_filename}>
-                  {focusedImage.original_filename}
-                </strong>
-              </div>
-              <div className="rv-media-viewer-actions">
-                <StatusBadge status={focusedImage.annotation_status} />
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => toggleSelected(focusedImage.id)}
-                >
-                  {selectedImageIds.includes(focusedImage.id)
-                    ? "Remove from batch"
-                    : "Add to batch"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenAnnotation?.(focusedImage.id)}
-                  disabled={!onOpenAnnotation}
-                >
-                  Open annotation editor
-                </button>
-              </div>
-            </div>
-
-            <FocusedImagePreview
-              key={`${project.id}:${focusedImage.id}`}
-              image={focusedImage}
-            />
-
             <div className="rv-filmstrip-heading">
               <span>
                 Image{" "}
@@ -969,7 +1136,9 @@ function GalleryContent({
                           image.thumbnail_path,
                         )}
                         alt=""
-                        loading="lazy"
+                        loading={
+                          image.id === focusedImage.id ? "eager" : "lazy"
+                        }
                         decoding="async"
                       />
                     ) : (
@@ -990,13 +1159,65 @@ function GalleryContent({
                 </button>
               ))}
             </div>
+
+            <div className="rv-media-viewer-toolbar">
+              <div>
+                <p className="eyebrow">Focused image</p>
+                <strong title={focusedImage.original_filename}>
+                  {focusedImage.original_filename}
+                </strong>
+              </div>
+              <div className="rv-media-viewer-actions">
+                <StatusBadge status={focusedImage.annotation_status} />
+                {onOpenPoseSource && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={openPose.isPending}
+                    onClick={() =>
+                      openPose.mutate(focusedImage.id, {
+                        onSuccess: (source) => onOpenPoseSource(source.id),
+                      })
+                    }
+                  >
+                    {openPose.isPending
+                      ? "Opening pose editor…"
+                      : "Annotate keypoints"}
+                  </button>
+                )}
+                {openPose.error && (
+                  <span role="alert">{openPose.error.message}</span>
+                )}
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => toggleSelected(focusedImage.id)}
+                >
+                  {selectedImageIds.includes(focusedImage.id)
+                    ? "Remove from batch"
+                    : "Add to batch"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenAnnotation?.(focusedImage.id)}
+                  disabled={!onOpenAnnotation}
+                >
+                  Open annotation editor
+                </button>
+              </div>
+            </div>
+
+            <FocusedImagePreview
+              key={`${project.id}:${focusedImage.id}`}
+              image={focusedImage}
+            />
           </div>
 
           <aside
             className="rv-media-context"
             aria-label="Focused image inspector"
           >
-            <p className="eyebrow">Image inspector</p>
+            <p className="eyebrow">Focused image</p>
             <h3>{focusedImage.original_filename}</h3>
             <dl>
               <div>
@@ -1025,8 +1246,7 @@ function GalleryContent({
             </dl>
             <p>
               The central viewer is for scientific review and navigation. Open
-              the annotation editor for geometry edits, model proposals, scale
-              calibration, and verified annotation changes.
+              the editor to change geometry or review predictions.
             </p>
           </aside>
           <label className="rv-gallery-wrap-toggle">
@@ -1043,99 +1263,13 @@ function GalleryContent({
 
       <details
         className="gallery-advanced"
+        ref={annotationImportRef}
         open={showAdvanced}
         onToggle={(event) => setShowAdvanced(event.currentTarget.open)}
       >
         <summary>Advanced annotation import</summary>
         <AnnotationImportControls projectId={project.id} />
       </details>
-
-      <form className="gallery-filters" onSubmit={applyFilters}>
-        <label>
-          Filename
-          <input
-            value={filenameDraft}
-            placeholder="Search filenames"
-            onChange={(event) => {
-              const value = event.target.value;
-              setFilenameDraft(value);
-              setFilters((current) => ({ ...current, filename: value.trim() }));
-              setPage(1);
-            }}
-          />
-        </label>
-        <label>
-          Filter status
-          <select
-            value={statusDraft}
-            onChange={(event) => setStatusDraft(event.target.value)}
-          >
-            {statuses.map((item) => (
-              <option key={item.value || "all"} value={item.value}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Group key
-          <input
-            value={groupDraft}
-            placeholder="Filter related images"
-            onChange={(event) => setGroupDraft(event.target.value)}
-          />
-        </label>
-        <label>
-          Sort
-          <select
-            value={sortBy}
-            onChange={(event) => {
-              setSortBy(event.target.value as typeof sortBy);
-              setPage(1);
-            }}
-          >
-            <option value="newest">Newest first</option>
-            <option value="oldest">Oldest first</option>
-            <option value="filename">Filename</option>
-            <option value="annotations">Annotation count</option>
-          </select>
-        </label>
-        <button type="submit">Apply filters</button>
-        <button type="button" className="secondary" onClick={resetFilters}>
-          Clear
-        </button>
-      </form>
-
-      <div className="gallery-selection-toolbar" aria-live="polite">
-        <strong>{selectedImageIds.length} selected</strong>
-        <button
-          type="button"
-          className="secondary"
-          disabled={visibleImages.length === 0}
-          onClick={() =>
-            setSelectedImageIds(visibleImages.map((image) => image.id))
-          }
-        >
-          Select all visible
-        </button>
-        <button
-          type="button"
-          className="secondary"
-          disabled={selectedImageIds.length === 0}
-          onClick={() => setSelectedImageIds([])}
-        >
-          Clear selection
-        </button>
-        {images.data?.items.some((item) => !item.thumbnail_path) && (
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => void images.refetch()}
-          >
-            Refresh pending thumbnails
-          </button>
-        )}
-      </div>
 
       {images.isPending && (
         <LoadingState
@@ -1165,17 +1299,39 @@ function GalleryContent({
           }
         />
       )}
-      <div className="image-grid">
-        {visibleImages.map((image) => (
-          <ImageCard
-            key={image.id}
-            image={image}
-            selected={selectedImageIds.includes(image.id)}
-            onToggleSelected={toggleSelected}
-            onOpenAnnotation={onOpenAnnotation}
-          />
-        ))}
-      </div>
+      {collectionView === "table" && images.data && images.data.total > 0 && (
+        <ImageCollectionTable
+          images={visibleImages}
+          selected={selectedImageIds}
+          onToggle={toggleSelected}
+          onPreview={(id) => {
+            setFocusedImageId(id);
+            changeView("gallery");
+          }}
+          onAnnotate={
+            onOpenAnnotation
+              ? (id) => {
+                  setFocusedImageId(id);
+                  onOpenAnnotation(id);
+                }
+              : undefined
+          }
+        />
+      )}
+      {collectionView === "gallery" && (
+        <div className="image-grid">
+          {visibleImages.map((image) => (
+            <ImageCard
+              key={image.id}
+              image={image}
+              focused={focusedImage?.id === image.id}
+              selected={selectedImageIds.includes(image.id)}
+              onToggleSelected={toggleSelected}
+              onOpenAnnotation={onOpenAnnotation}
+            />
+          ))}
+        </div>
+      )}
 
       {images.data && images.data.pages > 1 && (
         <nav className="pagination" aria-label="Gallery pages">

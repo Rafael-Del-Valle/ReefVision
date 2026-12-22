@@ -1,0 +1,69 @@
+.rv-study-stages {
+  display: grid;
+  gap: 0.8rem;
+  padding: 1rem;
+  border: 1px solid var(--rv-border, #45626a);
+  border-radius: 0.75rem;
+  min-width: 0;
+}
+.rv-study-heading,
+.rv-study-detail {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem 1rem;
+}
+.rv-study-heading h4,
+.rv-study-heading p,
+.rv-study-detail p {
+  margin: 0;
+}
+.rv-study-heading p {
+  margin-top: 0.25rem;
+}
+.rv-study-stages ol {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.rv-study-stages li {
+  min-width: 0;
+}
+.rv-study-stages li button {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 0.38rem;
+  text-align: start;
+  justify-content: start;
+  padding: 0.45rem 0.55rem;
+  font-size: 0.85rem;
+  line-height: 1.3;
+}
+.rv-study-stages li button span {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+.rv-study-stages li button[aria-current="step"] {
+  border-inline-start: 0.28rem solid currentColor;
+  font-weight: 700;
+}
+.rv-study-stages li button[aria-pressed="true"] {
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+}
+.rv-study-detail p {
+  flex: 1 1 22rem;
+}
+
+.rv-study-meta {
+  display: grid;
+  gap: 0.15rem;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}

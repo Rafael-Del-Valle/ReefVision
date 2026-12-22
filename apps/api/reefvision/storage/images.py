@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import hashlib
+import logging
 import os
 import shutil
 import struct
@@ -13,13 +13,15 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import IO, Any
 
 from PIL import ExifTags, Image, UnidentifiedImageError
 
 from reefvision.config import Settings
 from reefvision.domain.errors import ValidationError
 from reefvision.storage.projects import resolve_managed_project_path
+
+LOGGER = logging.getLogger(__name__)
 
 # File extensions are only a preflight filter; Pillow verifies the actual decoded format.
 SUPPORTED_EXTENSIONS = {
@@ -39,6 +41,7 @@ SUPPORTED_EXTENSIONS = {
 }
 FORMAT_DETAILS = {
     "JPEG": (".jpg", "image/jpeg"),
+    "MPO": (".jpg", "image/jpeg"),
     "PNG": (".png", "image/png"),
     "TIFF": (".tiff", "image/tiff"),
     "WEBP": (".webp", "image/webp"),
@@ -90,7 +93,26 @@ def ensure_supported_extension(filename: str) -> None:
         raise UnsupportedImageError("Supported image types are JPEG, PNG, TIFF, WebP, BMP, and GIF")
 
 
-def stream_to_staging(source: BinaryIO, destination: Path) -> tuple[str, int]:
+def cleanup_owned_import_path(path: Path) -> None:
+    """Remove an artifact created by this import without hiding its outcome."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        # A scanner or disconnected volume can hold an unreferenced copy.
+        LOGGER.warning("Could not clean up import artifact %s", path, exc_info=True)
+
+
+def original_bytes_match(path: Path, file_size_bytes: int, digest: str) -> bool:
+    """Verify the actual managed original without changing it."""
+    with path.open("rb") as stored:
+        if os.fstat(stored.fileno()).st_size != file_size_bytes:
+            return False
+        return hashlib.file_digest(stored, "sha256").hexdigest() == digest
+
+
+def stream_to_staging(
+    source: IO[bytes], destination: Path, *, max_bytes: int | None = None
+) -> tuple[str, int]:
     """Write a staged file completely, fsync it, and return checksum and byte count."""
 
     digest = hashlib.sha256()
@@ -101,16 +123,18 @@ def stream_to_staging(source: BinaryIO, destination: Path) -> tuple[str, int]:
         with destination.open("xb") as output:
             created = True
             while chunk := source.read(1024 * 1024):
+                total += len(chunk)
+                if max_bytes is not None and total > max_bytes:
+                    raise ValidationError("Source exceeds the allowed byte bound")
                 output.write(chunk)
                 digest.update(chunk)
-                total += len(chunk)
             output.flush()
             os.fsync(output.fileno())
     except Exception:
         # Exclusive creation may fail because another upload already owns
         # this UUID path. Never delete a file that this call did not create.
         if created:
-            destination.unlink(missing_ok=True)
+            cleanup_owned_import_path(destination)
         raise
     return digest.hexdigest(), total
 
@@ -185,6 +209,32 @@ def _capture_timestamp(exif: dict[int, Any]) -> datetime | None:
     return None
 
 
+def recover_explicit_exif_capture_time(
+    stored: datetime, metadata: dict[str, Any]
+) -> datetime | None:
+    """Recover UTC after SQLite strips the importer's known offset.
+
+    Only DateTimeOriginal with its explicit offset can establish capture time.
+    The derived instant must agree with the stored UTC wall clock.
+    """
+    exif = metadata.get("exif")
+    if not isinstance(exif, dict) or metadata.get("exif_warning"):
+        return None
+    offset = exif.get("OffsetTimeOriginal")
+    if not isinstance(offset, str) or not offset.rstrip("\x00"):
+        return None
+    recovered = _capture_timestamp(
+        {
+            36867: exif.get("DateTimeOriginal"),
+            36881: offset.rstrip("\x00"),
+            37521: exif.get("SubsecTimeOriginal"),
+        }
+    )
+    if recovered is not None and recovered.replace(tzinfo=None) == stored:
+        return recovered
+    return None
+
+
 def inspect_staged_image(path: Path, sha256: str, file_size_bytes: int) -> InspectedImage:
     try:
         with Image.open(path) as image:
@@ -212,7 +262,30 @@ def inspect_staged_image(path: Path, sha256: str, file_size_bytes: int) -> Inspe
             # error. Importing that first frame as a still scientific image
             # would silently discard the remaining time points. Preserve the
             # entire source by rejecting multi-frame containers before commit.
-            if getattr(image, "n_frames", 1) != 1:
+            mpo: dict[str, Any] | None = None
+            frame_count = getattr(image, "n_frames", 1)
+            if decoded_format == "MPO":
+                # MPF offset zero identifies the primary JPEG. Auxiliary images
+                # may be thumbnails, alternate views or other payloads.
+                entries = getattr(image, "mpinfo", {}).get(0xB002)
+                if (
+                    not isinstance(entries, list)
+                    or len(entries) != frame_count
+                    or not entries
+                    or not all(isinstance(entry, dict) for entry in entries)
+                    or entries[0].get("DataOffset") != 0
+                ):
+                    raise InvalidImageError("MPO primary JPEG entry cannot be verified")
+                image.seek(0)
+                mpo = {
+                    "frame_count": frame_count,
+                    "auxiliary_frame_count": frame_count - 1,
+                    "selected_frame": 0,
+                    "frame_roles": [
+                        entry.get("Attribute", {}).get("MPType", "Unspecified") for entry in entries
+                    ],
+                }
+            elif frame_count != 1:
                 raise UnsupportedImageError(
                     f"Multi-frame {decoded_format} cannot be imported as a single scientific image"
                 )
@@ -254,6 +327,8 @@ def inspect_staged_image(path: Path, sha256: str, file_size_bytes: int) -> Inspe
                 "info": safe_info,
                 "exif": named_exif,
             }
+            if mpo is not None:
+                metadata["mpo"] = mpo
             if exif_warning is not None:
                 metadata["exif_warning"] = exif_warning
             return InspectedImage(
@@ -307,13 +382,12 @@ def commit_staged_image(staged_path: Path, destination: Path) -> None:
             raise ValidationError("Managed image destination already exists") from collision
         except Exception:
             if created:
-                destination.unlink(missing_ok=True)
+                cleanup_owned_import_path(destination)
             raise
     # The original has already been published. A transient failure to remove
     # its staging link must not turn a valid import into an orphaned original
     # with no database record. Retain the staging copy for later cleanup.
-    with contextlib.suppress(OSError):
-        staged_path.unlink()
+    cleanup_owned_import_path(staged_path)
 
 
 def _unique_rendition_temporary(destination: Path) -> Path:

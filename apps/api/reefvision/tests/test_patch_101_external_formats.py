@@ -42,6 +42,8 @@ def test_coco_json_preserves_categories_annotations_and_unreferenced_labels(
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["boxes_imported"] == 1
+    assert response.json()["format"] == "coco"
+    assert response.json()["annotation_files"] == 1
     assert payload["masks_imported"] == 1
 
     with cast(FastAPI, client.app).state.session_factory() as session:
@@ -95,6 +97,8 @@ def test_coco_uncompressed_rle_remains_editable_mask(
     )
     assert response.status_code == 200, response.text
     assert response.json()["masks_imported"] == 1
+    assert response.json()["format"] == "coco"
+    assert response.json()["annotation_files"] == 1
     with cast(FastAPI, client.app).state.session_factory() as session:
         masks = list(
             session.scalars(select(MaskAnnotation).where(MaskAnnotation.image_id == image_id))
@@ -120,6 +124,8 @@ def test_yolo_data_yaml_and_labels_transfer_all_class_names(
     )
     assert response.status_code == 200, response.text
     assert response.json()["boxes_imported"] == 1
+    assert response.json()["format"] == "yolo"
+    assert response.json()["annotation_files"] == 1
     with cast(FastAPI, client.app).state.session_factory() as session:
         labels = list(
             session.scalars(select(LabelClass).where(LabelClass.project_id == project["id"]))

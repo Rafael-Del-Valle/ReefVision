@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import platform
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 
@@ -14,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from reefvision import __version__
 from reefvision.config import Settings
+from reefvision.main import create_app
 from reefvision.services.system import SystemService
 from reefvision.storage.backups import BACKUP_FORMAT_VERSION
 
@@ -21,7 +24,10 @@ from reefvision.storage.backups import BACKUP_FORMAT_VERSION
 def set_alembic_revision(database_path: Path, revision: str) -> None:
     connection = sqlite3.connect(database_path)
     try:
-        connection.execute("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32))")
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS alembic_version "
+            "(version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
+        )
         connection.execute("DELETE FROM alembic_version")
         connection.execute("INSERT INTO alembic_version(version_num) VALUES (?)", (revision,))
         connection.commit()
@@ -57,6 +63,21 @@ def test_system_version_reports_paths_and_schema(
     assert payload["current_schema_revision"] is None
 
 
+def test_machine_compatibility_reports_the_backend_host_without_private_paths(
+    client: TestClient,
+) -> None:
+    response = client.get("/api/v1/system/compatibility/machine")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "operating_system": platform.system(),
+        "os_release": platform.release(),
+        "os_version": platform.version(),
+        "architecture": platform.machine(),
+        "packaged_backend": bool(getattr(sys, "frozen", False)),
+    }
+
+
 def test_system_service_uses_resolved_alembic_paths(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -79,8 +100,15 @@ def test_system_service_uses_resolved_alembic_paths(
     assert script.get_current_head() == current_head_revision()
 
 
-def test_system_compatibility_reports_pending_migrations_for_blank_db(client: TestClient) -> None:
-    response = client.get("/api/v1/system/compatibility")
+def test_system_compatibility_reports_pending_migrations_for_blank_db(
+    test_settings: Settings,
+) -> None:
+    app = create_app(test_settings)
+    try:
+        with TestClient(app) as client:
+            response = client.get("/api/v1/system/compatibility")
+    finally:
+        app.state.engine.dispose()
 
     assert response.status_code == 200
     payload = response.json()

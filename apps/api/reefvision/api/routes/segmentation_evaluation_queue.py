@@ -32,6 +32,7 @@ def queue_segmentation_evaluation(
         incumbent_model_id=payload.incumbent_model_id,
         minimum_images=payload.minimum_images,
         minimum_masks=payload.minimum_masks,
+        external_incumbent_diagnostic=payload.external_incumbent_diagnostic,
         minimum_mask_map50=payload.minimum_mask_map50,
         minimum_gain=payload.minimum_gain,
     )

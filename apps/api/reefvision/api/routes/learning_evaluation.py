@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from reefvision.api.dependencies import get_db_session
 from reefvision.schemas.learning_evaluation import (
+    CheckpointEvaluationSummary,
     LearningDeploymentResponse,
     LearningEvaluationRequest,
     LearningEvaluationResponse,
@@ -19,6 +20,19 @@ DbSession = Annotated[Session, Depends(get_db_session)]
 
 def service(request: Request, session: Session) -> LearningEvaluationService:
     return LearningEvaluationService(session, request.app.state.settings)
+
+
+@router.get("/projects/{project_id}/learning/checkpoint-evaluations")
+def list_checkpoint_evaluations(
+    project_id: str,
+    candidate_model_id: str,
+    dataset_version_id: str,
+    request: Request,
+    session: DbSession,
+) -> list[CheckpointEvaluationSummary]:
+    return service(request, session).checkpoint_evaluations(
+        project_id, candidate_model_id, dataset_version_id
+    )
 
 
 @router.post(

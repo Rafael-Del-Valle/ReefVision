@@ -97,9 +97,9 @@ def task_dataset_preflight(
             )
         if raster_mask_count > 0:
             warnings.append(
-                f"{raster_mask_count} raster mask(s) will be excluded from YOLO "
-                "polygon-segmentation training; use semantic-mask training or "
-                "convert them to polygons"
+                f"{raster_mask_count} raster mask(s) require conversion to single polygons "
+                "for YOLO. Holes or separate regions block export. Polygon boundaries "
+                "may change. Keep the original masks for measurement."
             )
     elif task == SEMANTIC_SEGMENTATION_TASK:
         semantic_counts_by_split = {

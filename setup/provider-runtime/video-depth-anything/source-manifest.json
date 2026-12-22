@@ -1,0 +1,14 @@
+{
+  "provider": "video_depth_anything",
+  "repository": "DepthAnything/Video-Depth-Anything",
+  "commit": "4f5ae23172ba60fd7bc11ef671cca678842c7072",
+  "source_url": "https://github.com/DepthAnything/Video-Depth-Anything/archive/4f5ae23172ba60fd7bc11ef671cca678842c7072.zip",
+  "license": "Apache-2.0",
+  "reefvision_compatibility_patch": {
+    "file": "video_depth_anything/dpt_temporal.py",
+    "description": "Replace EasyDict mapping with builtin dict; keep **kwargs behavior",
+    "upstream_behavior_preserved": true,
+    "patched_file_sha256": "fa20ce6bb2e9dab530aa91e49c374a4a0249cdc8c78c05d55e632abb4d0c9e45"
+  },
+  "installed_at_utc": "2026-11-20T17:00:42.171562+00:00"
+}

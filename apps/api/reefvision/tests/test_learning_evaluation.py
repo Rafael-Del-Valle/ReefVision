@@ -15,6 +15,7 @@ from reefvision.schemas.learning_evaluation import LearningEvaluationRequest
 from reefvision.services.learning_evaluation import LearningEvaluationService
 from reefvision.services.project_learning import ProjectLearningService
 from reefvision.storage.projects import resolve_managed_project_path
+from reefvision.tests.test_model_inference import approve_generated_checkpoint
 from reefvision.tests.test_project_learning import config, seed
 from reefvision.tests.test_training_workspace import _patch_training_foundation
 
@@ -83,6 +84,7 @@ def evaluation_fixture(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> d
         )
         session.add(model)
         session.commit()
+        approve_generated_checkpoint(client, model.project_id, model.id, model.sha256)
         project.update(model_id=model.id, version_id=result.dataset_version.id)
     return project
 
@@ -203,6 +205,7 @@ def test_prior_incumbent_with_group_safe_parent_lineage_can_be_compared(
         )
         session.add(candidate)
         session.commit()
+        approve_generated_checkpoint(client, candidate.project_id, candidate.id, candidate.sha256)
 
         queued = LearningEvaluationService(session, app.state.settings).create(
             project["id"],
@@ -244,3 +247,107 @@ def test_evaluation_rejects_unknown_checkpoint_lineage_and_corruption(
         resolve_managed_project_path(app.state.settings, model.managed_path).write_bytes(b"corrupt")
         with pytest.raises(ValidationError, match="checksum"):
             service.create(project["id"], request)
+
+
+def test_external_incumbent_is_validation_diagnostic_only(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = evaluation_fixture(client, monkeypatch)
+    app = cast(FastAPI, client.app)
+    with app.state.session_factory() as session:
+        native = session.get(ModelRegistration, project["model_id"])
+        assert native
+        external = ModelRegistration(
+            project_id=native.project_id,
+            purpose="detector",
+            display_name="Imported",
+            source_filename="external.pt",
+            managed_path=native.managed_path.replace("evaluation.pt", "external.pt"),
+            sha256=sha256(b"external").hexdigest(),
+            file_size_bytes=8,
+            framework="ultralytics",
+            task="detect",
+            provider_name="ultralytics",
+            provider_version="8.3.228",
+            metadata_json={},
+        )
+        resolve_managed_project_path(app.state.settings, external.managed_path).write_bytes(
+            b"external"
+        )
+        session.add(external)
+        session.commit()
+        approve_generated_checkpoint(client, external.project_id, external.id, external.sha256)
+        root = f"/api/v1/projects/{native.project_id}/learning/evaluations"
+        body = {
+            "dataset_version_id": project["version_id"],
+            "candidate_model_id": native.id,
+            "incumbent_model_id": external.id,
+            "minimum_images": 2,
+            "minimum_objects_per_class": 2,
+        }
+        assert not client.post(root, json=body).is_success
+        body["external_incumbent_diagnostic"] = True
+        result = client.post(root, json=body)
+        assert result.is_success, result.text
+        assert not client.post(root, json={**body, "split": "test"}).is_success
+        parent = session.get(Job, result.json()["id"])
+        assert parent and parent.request_json["incumbent_checksum"] == external.sha256
+        children = [
+            session.get(Job, result.json()[role + "_job_id"]) for role in ("candidate", "incumbent")
+        ]
+        for job in children:
+            assert job and job.request_json["evaluation_only"]
+            job.status = "succeeded"
+        session.commit()
+        done = client.get(root + "/" + parent.id).json()
+        assert done["candidate_metrics"] and done["incumbent_metrics"]
+        assert not done["promotion_eligible"] and any(
+            "external" in b.lower() for b in done["blockers"]
+        )
+        assert client.post(root + "/" + parent.id + "/promote").status_code == 409
+
+
+def test_checkpoint_score_history_is_scoped_to_the_solo_cohort(client: TestClient) -> None:
+    project = seed(client)
+    project_id = project["id"]
+    app = cast(FastAPI, client.app)
+    with app.state.session_factory() as session:
+
+        def row(kind: str, candidate: str, dataset: str, incumbent: str | None = None) -> Job:
+            return Job(
+                project_id=project_id,
+                job_type=kind,
+                status="completed",
+                request_json={
+                    "candidate_model_id": candidate,
+                    "dataset_version_id": dataset,
+                    "incumbent_model_id": incumbent,
+                    "split": "validation",
+                },
+            )
+
+        desired = row("learning_evaluation", "fish", "frozen")
+        mask = row("segmentation_learning_evaluation", "mask", "frozen")
+        session.add_all(
+            [
+                desired,
+                mask,
+                row("learning_evaluation", "fish", "other"),
+                row("learning_evaluation", "fish", "frozen", "paired"),
+                row("unrelated", "fish", "frozen"),
+            ]
+        )
+        session.commit()
+        desired_id, mask_id = desired.id, mask.id
+
+    def history(project: str, model: str) -> list[str]:
+        response = client.get(
+            f"/api/v1/projects/{project}/learning/checkpoint-evaluations",
+            params={"candidate_model_id": model, "dataset_version_id": "frozen"},
+        )
+        assert response.status_code == 200, response.text
+        return [record["id"] for record in response.json()]
+
+    assert history(project_id, "fish") == [desired_id]
+    assert history(project_id, "mask") == [mask_id]
+    assert history("unrelated-project", "fish") == []
